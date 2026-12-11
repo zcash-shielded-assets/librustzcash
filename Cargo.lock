@@ -3270,6 +3270,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orchard"
 version = "0.17.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/orchard.git?rev=9ffda1b912ab6070debd49304ccf660f3f373628#9ffda1b912ab6070debd49304ccf660f3f373628"
 dependencies = [
  "aes 0.9.2",
  "bitvec",
@@ -4488,6 +4489,7 @@ dependencies = [
 [[package]]
 name = "sapling-crypto"
 version = "0.10.0-pre.0"
+source = "git+https://github.com/zcash-shielded-assets/sapling-crypto.git?rev=595a9aea7804951ada3a433e829e58661def9347#595a9aea7804951ada3a433e829e58661def9347"
 dependencies = [
  "aes 0.9.2",
  "bellman",
