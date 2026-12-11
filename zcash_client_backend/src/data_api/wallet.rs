@@ -68,7 +68,7 @@ use sapling::{
 use transparent::{address::TransparentAddress, builder::TransparentSigningSet, bundle::OutPoint};
 use zcash_address::ZcashAddress;
 use zcash_keys::{
-    address::{Address, UnifiedAddress},
+    address::{Address, TransparentReceiver, UnifiedAddress},
     keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
 };
 use zcash_primitives::transaction::{
@@ -89,25 +89,41 @@ use zip321::Payment;
 #[cfg(feature = "orchard")]
 use {
     crate::data_api::anchor_retention::PoolMigrationParams,
-    zcash_protocol::{consensus::NetworkUpgrade, zip318::PoolMigrationConstants},
+    zcash_protocol::zip318::PoolMigrationConstants,
 };
+
+#[cfg(any(feature = "orchard", feature = "transparent-inputs"))]
+use zcash_protocol::consensus::NetworkUpgrade;
 
 #[cfg(feature = "transparent-inputs")]
 use {
     super::CoinbaseFilter,
     crate::{
-        fees::ChangeValue,
+        fees::{
+            ChangeValue,
+            zip317::{self, Zip317FeeRule},
+        },
         proposal::StepOutput,
-        wallet::{TransparentAddressMetadata, TransparentAddressSource},
+        wallet::{TransparentAddressMetadata, TransparentAddressSource, WalletTransparentOutput},
     },
     core::convert::Infallible,
-    input_selection::ShieldingSelector,
-    std::collections::HashMap,
+    input_selection::{LockFilter, ShieldingSelector},
+    std::collections::{BTreeSet, HashMap},
     transparent::bundle::TxOut,
 };
 
+#[cfg(any(feature = "transparent-key-import", feature = "pczt"))]
+use zcash_script::script as zs_script;
 #[cfg(feature = "transparent-key-import")]
-use zcash_script::script::{self as zs_script, Evaluable};
+use zcash_script::script::Evaluable;
+
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+use {
+    crate::wallet::Exposure,
+    secp256k1::PublicKey,
+    zcash_keys::keys::transparent::{NonHardenedChildIndex, zip48},
+    zip32::fingerprint::SeedFingerprint,
+};
 
 #[cfg(feature = "pczt")]
 use {
@@ -123,11 +139,14 @@ use {
     std::collections::BTreeMap,
     transparent::pczt::Bip32Derivation,
     zcash_note_encryption::{Domain, ShieldedOutput, try_output_recovery_with_pkd_esk},
-    zcash_protocol::{consensus::NetworkConstants, value::BalanceError},
+    zcash_protocol::consensus::NetworkConstants,
 };
 
 #[cfg(all(feature = "pczt", feature = "zsa"))]
 use orchard::zsa::OrchardZSADomain;
+
+#[cfg(any(feature = "transparent-inputs", feature = "pczt"))]
+use zcash_protocol::value::BalanceError;
 
 pub mod input_selection;
 use input_selection::{
@@ -350,6 +369,12 @@ pub type ExtractErrT<DbT, N> = Error<
     Infallible,
     N,
 >;
+
+/// Errors that may be generated when the wallet reads or updates the state that a PCZT refers
+/// to, without building or extracting a transaction.
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+pub type PcztWalletErrT<DbT> =
+    Error<<DbT as WalletRead>::Error, Infallible, Infallible, Infallible, Infallible, Infallible>;
 
 /// A wrapper type around [`BlockHeight`] that represents the _next_ chain tip.
 ///
@@ -1263,6 +1288,331 @@ where
     Ok(proposal)
 }
 
+/// Constructs a proposal to shield all of the funds held at the provided transparent
+/// addresses into a single note of `account` in the `to_pool` shielded pool.
+///
+/// The value of that note is the total of the selected UTXOs less the fee, and must be at
+/// least `fee_rule`'s marginal fee, the dust limit. When the selected UTXOs are worth less
+/// than the fee plus the marginal fee, this returns [`Error::Change`] with
+/// [`ChangeError::InsufficientFunds`] instead of proposing a dust note, or a note worth
+/// nothing.
+///
+/// Where [`propose_shielding`] lets its change strategy prefer a pool, here `to_pool` is a
+/// requirement: if the value cannot be placed in it, this returns
+/// [`ProposalError::ShieldingPoolUnavailable`] and locks no inputs. That happens when the
+/// account has no receiver in `to_pool`, and when `to_pool` is not accepting deposits at the
+/// target height: Sapling is withdrawal-only from NU8, Orchard is unavailable before NU5
+/// and withdrawal-only from NU6.3, and Ironwood is unavailable before NU6.3.
+///
+/// Only funds of `account` are shielded: if `from_addrs` contains an address at which the
+/// wallet holds funds of another account, this returns
+/// [`ProposalError::ShieldingSourceNotOwned`].
+///
+/// Spending outputs from several of `from_addrs` in one transaction links those addresses
+/// on chain. Pass a single address to shield its funds without linking it to the others. An
+/// ephemeral address is never linked this way: if funds at an ephemeral address would be spent
+/// together with funds at any other address, this returns
+/// [`ProposalError::EphemeralAddressLinkability`], and the ephemeral address must be shielded
+/// on its own.
+///
+/// `mode` states what happens to outputs at `from_addrs` that `output_filter` admits but the
+/// proposal does not spend: those that lack the confirmations `confirmations_policy`
+/// requires, coinbase outputs that have not reached maturity, those locked by another
+/// proposal, and those beyond the number of inputs that fits in one transaction.
+/// [`MaxSpendMode::MaxSpendable`] leaves them unspent; [`MaxSpendMode::Everything`] returns
+/// [`ProposalError::ShieldingIncomplete`] instead. Outputs worth no more than `fee_rule`'s
+/// marginal fee, which cost more to spend than they are worth, are not counted.
+///
+/// `fee_rule` determines the fee. `shielding_threshold`, `confirmations_policy`,
+/// `output_filter` and `lock_inputs` have the meaning they have for [`propose_shielding`].
+///
+/// [`ChangeError::InsufficientFunds`]: crate::fees::ChangeError::InsufficientFunds
+#[cfg(feature = "transparent-inputs")]
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn propose_shielding_to_pool<DbT, ParamsT, FeeRuleT, CommitmentTreeErrT>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    input_selector: &GreedyInputSelector<DbT>,
+    fee_rule: &FeeRuleT,
+    shielding_threshold: Zatoshis,
+    from_addrs: &[TransparentAddress],
+    account: <DbT as InputSource>::AccountId,
+    to_pool: ShieldedPool,
+    mode: MaxSpendMode,
+    confirmations_policy: ConfirmationsPolicy,
+    output_filter: CoinbaseFilter,
+    lock_inputs: Option<LockRequest>,
+) -> Result<
+    Proposal<FeeRuleT, Infallible>,
+    ProposeShieldingErrT<
+        DbT,
+        CommitmentTreeErrT,
+        GreedyInputSelector<DbT>,
+        zip317::SingleOutputChangeStrategy<FeeRuleT, DbT>,
+    >,
+>
+where
+    ParamsT: consensus::Parameters,
+    DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
+    FeeRuleT: Zip317FeeRule + Clone,
+    <FeeRuleT as FeeRule>::Error: From<BalanceError>,
+{
+    let (target_height, anchor_height) = wallet_db
+        .get_target_and_anchor_heights(confirmations_policy.trusted)
+        .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
+        .ok_or_else(|| Error::from(InputSelectorError::SyncRequired))?;
+
+    let pool_open = match to_pool {
+        ShieldedPool::Sapling => !params.is_nu_active(NetworkUpgrade::Nu8, target_height.into()),
+        #[cfg(feature = "orchard")]
+        ShieldedPool::Orchard => {
+            params.is_nu_active(NetworkUpgrade::Nu5, target_height.into())
+                && !ironwood_active_at(params, target_height)
+        }
+        #[cfg(feature = "orchard")]
+        ShieldedPool::Ironwood => ironwood_active_at(params, target_height),
+        #[cfg(not(feature = "orchard"))]
+        ShieldedPool::Orchard | ShieldedPool::Ironwood => false,
+    };
+    if !pool_open {
+        return Err(Error::Proposal(ProposalError::ShieldingPoolUnavailable(
+            to_pool,
+        )));
+    }
+
+    // The change strategy falls back to another pool when the account has no receiver in
+    // `to_pool`, and fails when it has no shielded receiver at all, so the receiver is checked
+    // here, before selection.
+    let can_receive = wallet_db
+        .get_change_receivers(account)
+        .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
+        .can_receive(PoolType::Shielded(to_pool));
+    if !can_receive {
+        return Err(Error::Proposal(ProposalError::ShieldingPoolUnavailable(
+            to_pool,
+        )));
+    }
+
+    // Every output at `from_addrs` that `output_filter` admits, whatever its confirmation
+    // depth, lock state or coinbase maturity: the outputs that ownership and
+    // `MaxSpendMode::Everything` are judged against.
+    let mut candidate_utxos = wallet_db
+        .get_spendable_transparent_outputs_for_addresses(
+            from_addrs,
+            target_height,
+            ConfirmationsPolicy::MIN,
+            output_filter,
+            LockFilter::Unfiltered,
+        )
+        .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?;
+    candidate_utxos.extend(
+        wallet_db
+            .get_immature_coinbase_outputs_for_addresses(from_addrs, target_height, output_filter)
+            .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?,
+    );
+    if let Some(foreign) = candidate_utxos.iter().find(|utxo| {
+        utxo.recipient_account()
+            .is_some_and(|recipient| *recipient != account)
+    }) {
+        return Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(
+            *foreign.recipient_address(),
+        )));
+    }
+
+    // The wallet only drops outputs worth no more than the standard marginal fee, but the change
+    // strategy also leaves out those worth no more than `fee_rule`'s, which cost more to spend
+    // than they are worth. `MaxSpendMode::Everything` does not count those as left behind.
+    let marginal_fee = Zip317FeeRule::marginal_fee(fee_rule, params, target_height);
+
+    // Under `MaxSpendMode::Everything`, any economic value at `from_addrs` that the selector
+    // cannot draw upon (locked, unconfirmed, or beyond the input cap) is left behind. The
+    // selector reports the outputs it draws upon, so this is decided before selection, whether
+    // or not selection would then succeed.
+    if let MaxSpendMode::Everything = mode {
+        let selectable = input_selector
+            .shielding_inputs(
+                wallet_db,
+                from_addrs,
+                target_height,
+                confirmations_policy,
+                output_filter,
+            )
+            .map_err(Error::from)?;
+        let selectable = selectable
+            .iter()
+            .map(|utxo| utxo.outpoint())
+            .collect::<BTreeSet<_>>();
+        check_shielding_complete(&candidate_utxos, &selectable, marginal_fee)?;
+    }
+
+    let change_strategy = zip317::SingleOutputChangeStrategy::<FeeRuleT, DbT>::new(
+        fee_rule.clone(),
+        None,
+        to_pool,
+        DustOutputPolicy::default(),
+    );
+    let proposal = input_selector
+        .propose_shielding(
+            params,
+            wallet_db,
+            &change_strategy,
+            shielding_threshold,
+            from_addrs,
+            account,
+            target_height,
+            anchor_height,
+            &wallet_db.pool_migration_params(params),
+            confirmations_policy,
+            output_filter,
+        )
+        .map_err(Error::from)?;
+
+    // The ownership check above read the outputs before selection, so an output recorded at
+    // `from_addrs` since then may have been selected without being checked.
+    let checked = candidate_utxos
+        .iter()
+        .map(|utxo| utxo.outpoint())
+        .collect::<BTreeSet<_>>();
+    check_shielding_inputs_owned(wallet_db, &proposal, &checked, &account, target_height)?;
+
+    // The change strategy only prefers `to_pool`: it falls back to another pool when the
+    // account cannot receive in `to_pool`, so the outcome is checked here, as the single
+    // note in `to_pool` that this function promises.
+    let lands_in_pool = proposal.steps().len() == 1
+        && matches!(
+            proposal.steps().first().balance().proposed_change(),
+            [change] if change.output_pool() == PoolType::Shielded(to_pool)
+        );
+    if !lands_in_pool {
+        return Err(Error::Proposal(ProposalError::ShieldingPoolUnavailable(
+            to_pool,
+        )));
+    }
+
+    // The change strategy refuses a note worth less than the marginal fee, requiring the fee
+    // plus the marginal fee, but lets a zero-valued note through. Shielding into one would
+    // make the transaction's only effect paying the fee, so it is refused the same way.
+    let balance = proposal.steps().first().balance();
+    if balance
+        .proposed_change()
+        .iter()
+        .all(|change| change.value() == Zatoshis::ZERO)
+    {
+        return Err(Error::Change(crate::fees::ChangeError::InsufficientFunds {
+            available: balance.total(),
+            required: (balance.fee_required() + marginal_fee)
+                .ok_or(Error::BalanceError(BalanceError::Overflow))?,
+        }));
+    }
+
+    // Selection read the outputs again, so an output that was selectable above may have been
+    // locked by another proposal since, and left out of this one.
+    if let MaxSpendMode::Everything = mode {
+        let spent = proposal
+            .steps()
+            .iter()
+            .flat_map(|step| step.transparent_inputs())
+            .map(|utxo| utxo.outpoint())
+            .collect::<BTreeSet<_>>();
+        check_shielding_complete(&candidate_utxos, &spent, marginal_fee)?;
+    }
+
+    proposal.check_transaction_size()?;
+
+    if let Some(request) = lock_inputs {
+        let lock_expiry_height = target_height + request.for_blocks();
+        lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
+    }
+
+    Ok(proposal)
+}
+
+/// Returns [`ProposalError::ShieldingIncomplete`] if any of `candidates` that is not in
+/// `covered` is worth more than `marginal_fee`, reporting the total value of those outputs.
+#[cfg(feature = "transparent-inputs")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn check_shielding_complete<
+    AccountId,
+    DbErrT,
+    CommitmentTreeErrT,
+    SelectionErrT,
+    FeeErrT,
+    ChangeErrT,
+>(
+    candidates: &[WalletTransparentOutput<AccountId>],
+    covered: &BTreeSet<&OutPoint>,
+    marginal_fee: Zatoshis,
+) -> Result<(), Error<DbErrT, CommitmentTreeErrT, SelectionErrT, FeeErrT, ChangeErrT, Infallible>> {
+    let value_left = candidates
+        .iter()
+        .filter(|utxo| !covered.contains(utxo.outpoint()))
+        .map(|utxo| utxo.value())
+        .filter(|value| *value > marginal_fee)
+        .sum::<Option<Zatoshis>>()
+        .ok_or(Error::BalanceError(BalanceError::Overflow))?;
+    if value_left > Zatoshis::ZERO {
+        Err(Error::Proposal(ProposalError::ShieldingIncomplete {
+            value_left,
+        }))
+    } else {
+        Ok(())
+    }
+}
+
+/// Returns [`ProposalError::ShieldingSourceNotOwned`] if `proposal` spends a transparent
+/// output that is not in `checked` and that the wallet does not record as received by
+/// `account` and spendable at `target_height`. The outputs in `checked` are not looked up.
+#[cfg(feature = "transparent-inputs")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn check_shielding_inputs_owned<
+    DbT,
+    FeeRuleT,
+    CommitmentTreeErrT,
+    SelectionErrT,
+    FeeErrT,
+    ChangeErrT,
+>(
+    wallet_db: &DbT,
+    proposal: &Proposal<FeeRuleT, Infallible>,
+    checked: &BTreeSet<&OutPoint>,
+    account: &<DbT as InputSource>::AccountId,
+    target_height: TargetHeight,
+) -> Result<
+    (),
+    Error<
+        <DbT as InputSource>::Error,
+        CommitmentTreeErrT,
+        SelectionErrT,
+        FeeErrT,
+        ChangeErrT,
+        Infallible,
+    >,
+>
+where
+    DbT: InputSource,
+{
+    for input in proposal
+        .steps()
+        .iter()
+        .flat_map(|step| step.transparent_inputs())
+        .filter(|input| !checked.contains(input.outpoint()))
+    {
+        // An output's account never changes once recorded, so reading it after selection
+        // is sound. An output no longer spendable cannot be confirmed as `account`'s.
+        let owned = wallet_db
+            .get_unspent_transparent_output(input.outpoint(), target_height)
+            .map_err(Error::DataSource)?
+            .is_some_and(|output| output.recipient_account() == Some(account));
+        if !owned {
+            return Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(
+                *input.recipient_address(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Errors that may be generated in construction of proposals for shielding coinbase
 /// transparent outputs to an arbitrary shielded recipient via
 /// [`propose_shielding_coinbase`].
@@ -1370,7 +1720,7 @@ struct StepResult<AccountId> {
 
 /// A set of spending keys for an account, for use in execution of transaction proposals.
 ///
-/// This consists of a [`UnifiedSpendingKey`], plus (if the `transparent-key-import` feature is
+/// This consists of a [`UnifiedSpendingKey`], which may hold keys for only some protocols, plus (if the `transparent-key-import` feature is
 /// enabled) a set of standalone transparent spending keys corresponding to inputs being spent in a
 /// transaction under construction.
 ///
@@ -1426,6 +1776,10 @@ impl Drop for SpendingKeys {
 /// an error occurs in transaction construction, proving, or signing.
 ///
 /// `rng` supplies the randomness used to construct, prove, and sign each transaction.
+///
+/// The account is the one that the viewing key of `spending_keys`'s [`UnifiedSpendingKey`]
+/// identifies. That key may hold keys for only some protocols. If the proposal spends from, or
+/// sends change to, a pool for which it holds no key, this returns [`Error::KeyNotAvailable`].
 ///
 /// When evaluating multi-step proposals, only transparent outputs of any given step may be spent
 /// in later steps; attempting to spend a shielded note (including change) output by an earlier
@@ -1693,6 +2047,10 @@ struct BuildState<P, AccountId> {
         Zatoshis,
         StepOutputIndex,
     )>,
+    /// The redeem scripts of the entries of `transparent_output_meta` that pay P2SH addresses
+    /// of the account, by index.
+    #[cfg(feature = "pczt")]
+    transparent_output_redeem_scripts: HashMap<usize, zs_script::Redeem>,
     #[cfg(feature = "transparent-inputs")]
     utxos_spent: Vec<OutPoint>,
 }
@@ -2139,7 +2497,7 @@ where
              utxos_spent: &mut Vec<_>,
              recipient_address: &TransparentAddress,
              outpoint: OutPoint,
-             txout: TxOut|
+             txout: TxOut<Zatoshis>|
              -> Result<(), CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>> {
                 let metadata = metadata_from_address(recipient_address)?;
                 match metadata.source() {
@@ -2174,6 +2532,19 @@ where
                     TransparentAddressSource::StandaloneAddress => {
                         return Err(Error::KeyNotAvailable(PoolType::Transparent));
                     }
+                    TransparentAddressSource::Zip48 {
+                        scope,
+                        address_index,
+                    } => {
+                        let redeem_script = ufvk
+                            .p2sh()
+                            .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                            .derive_address(*scope, *address_index)
+                            .1
+                            .weaken();
+                        utxos_spent.push(outpoint.clone());
+                        builder.add_transparent_p2sh_input(redeem_script, outpoint, txout)?;
+                    }
                 }
 
                 Ok(())
@@ -2201,7 +2572,7 @@ where
                 .transaction()
                 .transparent_bundle()
                 .ok_or(ProposalError::ReferenceError(*input_ref))?
-                .vout[outpoint.n() as usize];
+                .vout()[outpoint.n() as usize];
 
             add_transparent_input(
                 &mut builder,
@@ -2214,14 +2585,29 @@ where
         utxos_spent
     };
 
+    // Only shielded outputs are encrypted to an outgoing viewing key.
+    let has_shielded_outputs = proposal_step
+        .payment_pools()
+        .values()
+        .copied()
+        .chain(
+            proposal_step
+                .balance()
+                .proposed_change()
+                .iter()
+                .map(|change| change.output_pool()),
+        )
+        .any(|pool| matches!(pool, PoolType::Shielded(_)));
+
     let (external_ovk, internal_ovk) = match ovk_policy {
-        OvkPolicy::Sender => (
+        OvkPolicy::Sender if has_shielded_outputs => (
             Some(
                 ufvk.select_ovk(zip32::Scope::External, &input_sources)
                     .ok_or(Error::KeyNotAvailable(input_sources.head))?,
             ),
             None,
         ),
+        OvkPolicy::Sender => (None, None),
         OvkPolicy::Custom {
             external_ovk,
             internal_ovk,
@@ -2294,7 +2680,6 @@ where
                     external_ovk.map(|k| k.into()),
                     to,
                     payment_amount,
-                    orchard::note::AssetBase::zatoshi(),
                     memo.clone(),
                 )?;
                 orchard_output_meta.push((
@@ -2370,6 +2755,9 @@ where
         }
 
         match recipient {
+            // `Step::from_parts` checks the payment pool against the receivers that
+            // `zcash_address` recognizes, not against `ua`. Each arm therefore reports a
+            // missing receiver as an error.
             Address::Unified(ua) => match output_pool {
                 #[cfg(not(feature = "orchard"))]
                 PoolType::Shielded(ShieldedPool::Orchard) => {
@@ -2380,22 +2768,36 @@ where
                     // Legacy Orchard payment (pre-NU6.3). Once Ironwood is active, input
                     // selection assigns Orchard-receiver payments the Ironwood output pool
                     // instead, so this arm always builds a plain Orchard output.
-                    let to = *ua.orchard().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.orchard().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_orchard_output(&mut builder, &mut orchard_output_meta, to)?;
                 }
                 PoolType::Shielded(ShieldedPool::Sapling) => {
-                    let to = *ua.sapling().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.sapling().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_sapling_output(&mut builder, &mut sapling_output_meta, to)?;
                 }
                 PoolType::Transparent => {
-                    let to = *ua.transparent().expect("The mapping between payment pool and receiver is checked in step construction");
-                    add_transparent_output(&mut builder, &mut transparent_output_meta, to)?;
+                    match ua
+                        .transparent()
+                        .ok_or(ProposalError::PaymentPoolsMismatch)?
+                    {
+                        TransparentReceiver::Legacy(to) => {
+                            add_transparent_output(
+                                &mut builder,
+                                &mut transparent_output_meta,
+                                *to,
+                            )?;
+                        }
+                        // The builder cannot yet produce a post-quantum output.
+                        TransparentReceiver::PqP2sh(_) => {
+                            return Err(Error::ProposalNotSupported);
+                        }
+                    }
                 }
                 #[cfg(feature = "orchard")]
                 PoolType::Shielded(ShieldedPool::Ironwood) => {
                     // Ironwood payment (post-NU6.3): delivered to the recipient's Orchard
                     // receiver, but through the Ironwood bundle, a pool distinct from Orchard.
-                    let to = *ua.orchard().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.orchard().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_ironwood_output(&mut builder, &mut ironwood_output_meta, to)?;
                 }
                 #[cfg(not(feature = "orchard"))]
@@ -2473,7 +2875,6 @@ where
                             internal_ovk.map(|k| k.into()),
                             change_address,
                             change_value.value(),
-                            orchard::note::AssetBase::zatoshi(),
                             memo.clone(),
                         )?;
                         orchard_output_meta.push((
@@ -2489,7 +2890,6 @@ where
                             internal_ovk.map(|k| k.into()),
                             change_address,
                             change_value.value(),
-                            orchard::note::AssetBase::zatoshi(),
                             memo.clone(),
                         )?;
                         orchard_output_meta.push((
@@ -2581,6 +2981,11 @@ where
         }
     }
 
+    // The redeem scripts of the transparent outputs that pay P2SH addresses of the account, by
+    // index in `transparent_output_meta`.
+    #[cfg(feature = "pczt")]
+    let mut transparent_output_redeem_scripts = HashMap::new();
+
     // Add any transparent change outputs, sending them to the next available internal-scope
     // (change) transparent addresses of the account. As with ephemeral addresses above, this
     // reserves the internal addresses even if transaction construction subsequently fails.
@@ -2605,11 +3010,26 @@ where
                 transparent_change_outputs.len()
             );
 
-            for ((change_index, change_value), (change_address, _)) in transparent_change_outputs
-                .iter()
-                .zip(addresses_and_metadata)
+            #[cfg_attr(not(feature = "pczt"), allow(unused_variables))]
+            for ((change_index, change_value), (change_address, change_metadata)) in
+                transparent_change_outputs
+                    .iter()
+                    .zip(addresses_and_metadata)
             {
                 builder.add_transparent_output(&change_address, change_value.value())?;
+                #[cfg(feature = "pczt")]
+                if let TransparentAddressSource::Zip48 {
+                    scope,
+                    address_index,
+                } = change_metadata.source()
+                {
+                    let (_, redeem_script) = ufvk
+                        .p2sh()
+                        .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                        .derive_address(*scope, *address_index);
+                    transparent_output_redeem_scripts
+                        .insert(transparent_output_meta.len(), redeem_script);
+                }
                 transparent_output_meta.push((
                     TransparentBuildRecipient::InternalTransparent {
                         receiving_account: account_id,
@@ -2635,6 +3055,8 @@ where
         ironwood_output_meta,
         sapling_output_meta,
         transparent_output_meta,
+        #[cfg(feature = "pczt")]
+        transparent_output_redeem_scripts,
         #[cfg(feature = "transparent-inputs")]
         utxos_spent,
     })
@@ -2708,6 +3130,7 @@ where
                     spending_keys
                         .usk
                         .transparent()
+                        .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
                         .derive_secret_key(*scope, *address_index)
                         .expect("spending key derivation should not fail"),
                 );
@@ -2729,39 +3152,58 @@ where
             TransparentAddressSource::StandaloneAddress => {
                 return Err(Error::AddressNotRecognized(_address));
             }
+            // Unreachable in practice: a unified spending key has no P2SH item, so building a
+            // transaction that spends from a ZIP 48 multisig address fails before this point.
+            TransparentAddressSource::Zip48 { .. } => {
+                return Err(Error::KeyNotAvailable(PoolType::Transparent));
+            }
         }
     }
-    let sapling_extsks = &[
-        spending_keys.usk.sapling().clone(),
-        spending_keys
-            .usk
-            .sapling()
-            .derive_internal()
-            .ok_or(Error::KeyNotAvailable(PoolType::SAPLING))?,
-    ];
+    let sapling_extsks = match spending_keys.usk.sapling() {
+        Some(extsk) => vec![
+            extsk.clone(),
+            extsk
+                .derive_internal()
+                .ok_or(Error::KeyNotAvailable(PoolType::SAPLING))?,
+        ],
+        None => vec![],
+    };
     #[cfg(feature = "orchard")]
-    let orchard_saks = &[spending_keys.usk.orchard().into()];
+    let orchard_saks: Vec<orchard::keys::SpendAuthorizingKey> = spending_keys
+        .usk
+        .orchard()
+        .map(|sk| sk.into())
+        .into_iter()
+        .collect();
     #[cfg(not(feature = "orchard"))]
-    let orchard_saks = &[];
+    let orchard_saks = vec![];
     let build_result = build_state.builder.build(
         &transparent_signing_set,
-        sapling_extsks,
-        orchard_saks,
+        &transparent::builder::NoPqKeys,
+        &sapling_extsks,
+        &orchard_saks,
         rng,
         spend_prover,
         output_prover,
         fee_rule,
     )?;
 
+    // The builder adds wallet-internal outputs only to pools for which the spending key holds
+    // a key, so the IVK for each such output is present.
     #[cfg(feature = "orchard")]
-    let orchard_fvk: orchard::keys::FullViewingKey = spending_keys.usk.orchard().into();
+    let orchard_fvk: Option<orchard::keys::FullViewingKey> =
+        spending_keys.usk.orchard().map(|sk| sk.into());
     #[cfg(feature = "orchard")]
-    let orchard_internal_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::Internal);
+    let orchard_internal_ivk = orchard_fvk
+        .as_ref()
+        .map(|fvk| fvk.to_ivk(orchard::keys::Scope::Internal));
     // Same-address Orchard change (post-NU6.3, when spending Orchard notes) is returned to a spent
     // note's own address, which may be external-scoped; try the external IVK as well so such change
     // outputs remain decryptable for recording.
     #[cfg(feature = "orchard")]
-    let orchard_external_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
+    let orchard_external_ivk = orchard_fvk
+        .as_ref()
+        .map(|fvk| fvk.to_ivk(orchard::keys::Scope::External));
     #[cfg(feature = "orchard")]
     let orchard_outputs = build_state.orchard_output_meta.into_iter().enumerate().map(
         |(i, (recipient, value, memo))| {
@@ -2774,12 +3216,15 @@ where
                 build_result
                     .transaction()
                     .orchard_bundle()
-                    .and_then(|bundle| {
+                    .zip(
+                        orchard_internal_ivk
+                            .as_ref()
+                            .zip(orchard_external_ivk.as_ref()),
+                    )
+                    .and_then(|(bundle, (internal_ivk, external_ivk))| {
                         bundle
-                            .decrypt_output_with_key(output_index, &orchard_internal_ivk)
-                            .or_else(|| {
-                                bundle.decrypt_output_with_key(output_index, &orchard_external_ivk)
-                            })
+                            .decrypt_output_with_key(output_index, internal_ivk)
+                            .or_else(|| bundle.decrypt_output_with_key(output_index, external_ivk))
                             .map(|(note, _, _)| Note::Orchard {
                                 note,
                                 pool: orchard::ValuePool::Orchard,
@@ -2813,9 +3258,10 @@ where
                 build_result
                     .transaction()
                     .ironwood_bundle()
-                    .and_then(|bundle| {
+                    .zip(orchard_internal_ivk.as_ref())
+                    .and_then(|(bundle, internal_ivk)| {
                         bundle
-                            .decrypt_output_with_key(raw_output_index, &orchard_internal_ivk)
+                            .decrypt_output_with_key(raw_output_index, internal_ivk)
                             .map(|(note, _, _)| Note::Orchard { note, pool: orchard::ValuePool::Ironwood })
                     })
                     .expect(
@@ -2836,12 +3282,13 @@ where
             )
         });
 
-    let sapling_dfvk = spending_keys
-        .usk
-        .sapling()
-        .to_diversifiable_full_viewing_key();
-    let sapling_internal_ivk =
-        PreparedIncomingViewingKey::new(&sapling_dfvk.to_ivk(Scope::Internal));
+    let sapling_internal_ivk = spending_keys.usk.sapling().map(|extsk| {
+        PreparedIncomingViewingKey::new(
+            &extsk
+                .to_diversifiable_full_viewing_key()
+                .to_ivk(Scope::Internal),
+        )
+    });
     let sapling_outputs = build_state.sapling_output_meta.into_iter().enumerate().map(
         |(i, (recipient, value, memo))| {
             let output_index = build_result
@@ -2853,9 +3300,10 @@ where
                 build_result
                     .transaction()
                     .sapling_bundle()
-                    .and_then(|bundle| {
+                    .zip(sapling_internal_ivk.as_ref())
+                    .and_then(|(bundle, internal_ivk)| {
                         try_sapling_note_decryption(
-                            &sapling_internal_ivk,
+                            internal_ivk,
                             &bundle.shielded_outputs()[output_index],
                             zip212_enforcement(params, min_target_height.into()),
                         )
@@ -2880,7 +3328,7 @@ where
         build_result
             .transaction()
             .transparent_bundle()
-            .map_or(0, |b| b.vout.len()),
+            .map_or(0, |b| b.vout().len()),
     );
 
     #[allow(unused_variables)]
@@ -3041,13 +3489,11 @@ where
     // Build the transaction with the specified fee rule. The caller's expiry override
     // (validated against canonical ZIP 318 crossings) was applied via the builder in
     // `build_proposed_transaction` above, so the PCZT parts already carry it.
-    let build_result = build_state
-        .builder
-        .build_for_pczt(&mut *rng, fee_rule, |_| false)?;
+    let build_result = build_state.builder.build_for_pczt(&mut *rng, fee_rule)?;
 
     let created = Creator::build_from_parts(build_result.pczt_parts).ok_or(PcztError::Build)?;
 
-    let (io_finalized, _) = IoFinalizer::new(created).finalize_io(rng)?;
+    let io_finalized = IoFinalizer::new(created).finalize_io(rng)?;
 
     #[cfg(feature = "orchard")]
     let orchard_outputs = build_state
@@ -3303,6 +3749,10 @@ where
                                 scope,
                                 address_index,
                             } => Some((index, *scope, *address_index)),
+                            // The wallet knows the key origins of the participants of a ZIP 48
+                            // multisig, but not the ZIP 32 seed fingerprints that a derivation
+                            // names; each participant adds its own.
+                            TransparentAddressSource::Zip48 { .. } => None,
                             #[cfg(feature = "transparent-key-import")]
                             TransparentAddressSource::StandalonePubkey(_)
                             | TransparentAddressSource::StandaloneScript(_)
@@ -3344,10 +3794,14 @@ where
                 build_state.transparent_output_meta.len(),
                 updater.bundle().outputs().len(),
             );
+            let mut redeem_scripts = build_state.transparent_output_redeem_scripts;
             for (index, (recipient, _, _, _)) in
                 build_state.transparent_output_meta.into_iter().enumerate()
             {
                 updater.update_output_with(index, |mut output_updater| {
+                    if let Some(redeem_script) = redeem_scripts.remove(&index) {
+                        output_updater.set_redeem_script(redeem_script)?;
+                    }
                     let (pczt_recipient, external_address) =
                         PcztRecipient::from_transparent_recipient(recipient);
                     if let Some(user_address) = external_address {
@@ -3367,6 +3821,395 @@ where
         .finish();
 
     Ok(pczt)
+}
+
+/// An address of a [ZIP 48] account, at a scope and address index of the account.
+///
+/// [ZIP 48]: https://zips.z.cash/zip-0048
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zip48AccountAddress {
+    scope: zip32::Scope,
+    address_index: NonHardenedChildIndex,
+    exposed_at: Option<BlockHeight>,
+}
+
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+impl Zip48AccountAddress {
+    /// Constructs the address of a ZIP 48 account at `scope` and `address_index`, which the
+    /// wallet exposed at `exposed_at`, if it did.
+    pub fn new(
+        scope: zip32::Scope,
+        address_index: NonHardenedChildIndex,
+        exposed_at: Option<BlockHeight>,
+    ) -> Self {
+        Zip48AccountAddress {
+            scope,
+            address_index,
+            exposed_at,
+        }
+    }
+
+    /// Returns the scope of the address. An output to an internal address is change.
+    pub fn scope(&self) -> zip32::Scope {
+        self.scope
+    }
+
+    /// Returns the address index of the address within its scope.
+    pub fn address_index(&self) -> NonHardenedChildIndex {
+        self.address_index
+    }
+
+    /// Returns the height at which the wallet exposed the address, if it did. For change, an
+    /// exposed address is already allocated, such as to change of another transaction, and a
+    /// transaction that pays it is linkable to that one.
+    pub fn exposed_at(&self) -> Option<BlockHeight> {
+        self.exposed_at
+    }
+}
+
+/// Returns the height at which the wallet exposed the address that `metadata` describes, if
+/// it did.
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+fn exposed_at(metadata: &TransparentAddressMetadata) -> Option<BlockHeight> {
+    match metadata.exposure() {
+        Exposure::Exposed { at_height, .. } => Some(at_height),
+        Exposure::Unknown | Exposure::CannotKnow => None,
+    }
+}
+
+/// The recipient of a transparent output of a PCZT that spends from a [ZIP 48] account.
+///
+/// [ZIP 48]: https://zips.z.cash/zip-0048
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zip48OutputRecipient {
+    /// An address of the account.
+    Account(Zip48AccountAddress),
+    /// An address that the wallet does not recognize as an address of the account.
+    Foreign,
+}
+
+/// A PCZT to which [`add_zip48_cosigner_derivations`] added the derivations of a participant,
+/// with the recipient of each of its transparent outputs.
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+#[derive(Debug)]
+pub struct Zip48CosignedPczt {
+    pczt: pczt::Pczt,
+    recipients: Vec<Zip48OutputRecipient>,
+}
+
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+impl Zip48CosignedPczt {
+    /// Returns the updated PCZT.
+    pub fn pczt(&self) -> &pczt::Pczt {
+        &self.pczt
+    }
+
+    /// Returns the recipient of each transparent output of the PCZT, in output order.
+    pub fn recipients(&self) -> &[Zip48OutputRecipient] {
+        &self.recipients
+    }
+
+    /// Returns the updated PCZT and the recipients of its transparent outputs.
+    pub fn into_parts(self) -> (pczt::Pczt, Vec<Zip48OutputRecipient>) {
+        (self.pczt, self.recipients)
+    }
+}
+
+/// Adds to `pczt` the BIP 32 derivations of the keys that the participant `cosigner` of the
+/// [ZIP 48] multisig of `account_id` derives for the transparent inputs and outputs of `pczt`
+/// at addresses of the account. `seed_fingerprint` is the ZIP 32 fingerprint of the seed from
+/// which `cosigner` is derived.
+///
+/// Each transparent input must spend from an address of the account that the wallet tracks.
+/// A transparent output is to an address of the account if the wallet tracks it, or if it is
+/// the one change output that [`WalletRead::recognize_internal_addresses`] recognizes. Other
+/// change is reported as [`Zip48OutputRecipient::Foreign`]. The function sets the redeem
+/// script of each input and output at an address of the account, and the derivation of the key
+/// of `cosigner` with the full ZIP 48 path
+/// `m/48'/<coin_type>'/<account>'/133000'/<scope>/<address_index>`.
+///
+/// Returns the updated PCZT, with the recipient of each of its transparent outputs in order.
+/// The recipient of change that the wallet had already exposed carries the height at which it
+/// did. Unless the wallet exposed it for this same transaction, such as by an earlier call to
+/// [`expose_pczt_change`], the transaction reuses the address of other change, and the caller
+/// should warn about it or refuse to sign.
+///
+/// Returns:
+/// - [`Error::KeyNotAvailable`] if the account has no ZIP 48 full viewing key.
+/// - [`PcztError::NoTransparentInputs`] if `pczt` has no transparent input.
+/// - [`PcztError::UnrecognizedTransparentInput`] if a transparent input does not spend from a
+///   P2PKH or P2SH address.
+/// - [`Error::AddressNotRecognized`] if a transparent input does not spend from an address of
+///   the account that the wallet tracks.
+/// - [`PcztError::Zip48CosignerDerivation`] if `cosigner` is not a participant of the
+///   multisig, or if the wallet stores a scope and index for an address of the account from
+///   which the account derives another address.
+/// - [`Error::DataSource`] if more than one output is to an internal address of the account,
+///   from [`WalletRead::recognize_internal_addresses`].
+/// - [`PcztError::ForeignOutputDerivation`] if an output that is not to an address of the
+///   account carries a derivation from the seed of `cosigner`. A Signer that holds that seed
+///   might then treat the output as an output of the account.
+///
+/// This function does not write to the wallet. Once the user accepts `pczt`, call
+/// [`expose_pczt_change`] so that the wallet does not reserve its change address for other
+/// change.
+///
+/// [ZIP 48]: https://zips.z.cash/zip-0048
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+pub fn add_zip48_cosigner_derivations<DbT>(
+    wallet_db: &DbT,
+    account_id: <DbT as WalletRead>::AccountId,
+    pczt: pczt::Pczt,
+    cosigner: &zip48::AccountPubKey,
+    seed_fingerprint: &SeedFingerprint,
+) -> Result<Zip48CosignedPczt, PcztWalletErrT<DbT>>
+where
+    DbT: WalletRead,
+{
+    let fvk = wallet_db
+        .get_zip48_full_viewing_key(account_id)
+        .map_err(Error::DataSource)?
+        .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?;
+
+    let mut input_addresses = vec![];
+    let mut output_addresses = vec![];
+    // The indices of the outputs that carry a derivation from the seed of the cosigner.
+    let mut outputs_derived_from_seed = vec![];
+    let updater = Updater::new(pczt).update_transparent_with(|updater| {
+        for input in updater.bundle().inputs() {
+            input_addresses.push(TransparentAddress::from_script_from_chain(
+                input.script_pubkey(),
+            ));
+        }
+        for (index, output) in updater.bundle().outputs().iter().enumerate() {
+            output_addresses.push(TransparentAddress::from_script_pubkey(
+                output.script_pubkey(),
+            ));
+            if output
+                .bip32_derivation()
+                .values()
+                .any(|derivation| derivation.seed_fingerprint() == &seed_fingerprint.to_bytes())
+            {
+                outputs_derived_from_seed.push(index);
+            }
+        }
+        Ok(())
+    })?;
+
+    if input_addresses.is_empty() {
+        return Err(PcztError::NoTransparentInputs.into());
+    }
+    let mut inputs = vec![];
+    for (index, address) in input_addresses.into_iter().enumerate() {
+        inputs.push(address.ok_or(PcztError::UnrecognizedTransparentInput(index))?);
+    }
+
+    // The ZIP 48 paths of the input and output addresses that the wallet tracks, looked up at
+    // once.
+    let output_candidates = output_addresses
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    let paths = wallet_db
+        .get_transparent_addresses_metadata(
+            account_id,
+            &[inputs.clone(), output_candidates].concat(),
+        )
+        .map_err(Error::DataSource)?
+        .into_iter()
+        .map(|metadata| {
+            metadata.and_then(|metadata| match metadata.source() {
+                TransparentAddressSource::Zip48 {
+                    scope,
+                    address_index,
+                } => Some(Zip48AccountAddress::new(
+                    *scope,
+                    *address_index,
+                    exposed_at(&metadata),
+                )),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>();
+    // A data source that returns fewer entries than addresses leaves the rest unrecognized.
+    let (input_paths, output_paths) = paths
+        .split_at_checked(inputs.len())
+        .unwrap_or((&paths[..], &[]));
+
+    // The redeem script and the derivation of each input, computed before any write.
+    let mut input_updates = vec![];
+    for (index, address) in inputs.iter().enumerate() {
+        let path = input_paths
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or(Error::AddressNotRecognized(*address))?;
+        input_updates.push(zip48_cosigner_update(
+            &fvk,
+            cosigner,
+            seed_fingerprint,
+            path,
+            address,
+        )?);
+    }
+
+    // The recipients of the outputs to tracked external addresses of the account, and the
+    // candidates for change: the other P2SH outputs, and those to tracked internal addresses.
+    let mut output_path_iter = output_paths.iter();
+    let mut recipients = vec![];
+    let mut change_candidates = vec![];
+    for (index, address) in output_addresses.iter().enumerate() {
+        let Some(address) = address else {
+            recipients.push(Zip48OutputRecipient::Foreign);
+            continue;
+        };
+        match (output_path_iter.next().copied().flatten(), address) {
+            (Some(path), _) if path.scope() == zip32::Scope::External => {
+                recipients.push(Zip48OutputRecipient::Account(path));
+            }
+            (Some(path), _) => {
+                recipients.push(Zip48OutputRecipient::Foreign);
+                change_candidates.push((index, *address, path.exposed_at()));
+            }
+            (None, TransparentAddress::ScriptHash(_)) => {
+                recipients.push(Zip48OutputRecipient::Foreign);
+                change_candidates.push((index, *address, None));
+            }
+            (None, TransparentAddress::PublicKeyHash(_)) => {
+                recipients.push(Zip48OutputRecipient::Foreign);
+            }
+        }
+    }
+    let change_indices = wallet_db
+        .recognize_internal_addresses(
+            account_id,
+            &change_candidates
+                .iter()
+                .map(|(_, address, _)| *address)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(Error::DataSource)?;
+    for ((index, _, exposed_at), change_index) in change_candidates.into_iter().zip(change_indices)
+    {
+        if let Some(address_index) = change_index {
+            // `index` enumerates `output_addresses`, and `recipients` has one entry for each of
+            // them, so the index is in bounds.
+            recipients[index] = Zip48OutputRecipient::Account(Zip48AccountAddress::new(
+                zip32::Scope::Internal,
+                address_index,
+                exposed_at,
+            ));
+        }
+    }
+
+    for output_index in outputs_derived_from_seed {
+        if recipients.get(output_index) == Some(&Zip48OutputRecipient::Foreign) {
+            return Err(PcztError::ForeignOutputDerivation { output_index }.into());
+        }
+    }
+
+    // The redeem script and the derivation of each output to an address of the account.
+    let mut output_updates = vec![];
+    for (index, (recipient, address)) in recipients.iter().zip(&output_addresses).enumerate() {
+        if let (Zip48OutputRecipient::Account(path), Some(address)) = (recipient, address) {
+            output_updates.push((
+                index,
+                zip48_cosigner_update(&fvk, cosigner, seed_fingerprint, *path, address)?,
+            ));
+        }
+    }
+
+    let pczt = updater
+        .update_transparent_with(|mut updater| {
+            for (index, (redeem_script, pubkey, derivation)) in
+                input_updates.into_iter().enumerate()
+            {
+                updater.update_input_with(index, |mut input_updater| {
+                    input_updater.set_redeem_script(redeem_script.weaken())?;
+                    input_updater.set_bip32_derivation(pubkey.serialize(), derivation);
+                    Ok(())
+                })?;
+            }
+            for (index, (redeem_script, pubkey, derivation)) in output_updates {
+                updater.update_output_with(index, |mut output_updater| {
+                    output_updater.set_redeem_script(redeem_script)?;
+                    output_updater.set_bip32_derivation(pubkey.serialize(), derivation);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?
+        .finish();
+
+    Ok(Zip48CosignedPczt { pczt, recipients })
+}
+
+/// Marks the change output of `pczt`, if it pays an internal-scope transparent address of
+/// `account_id`, as exposed at the current chain tip height, so that the wallet does not
+/// reserve that address for other change.
+///
+/// The change address is recognized as [`WalletWrite::expose_internal_addresses`] recognizes
+/// it. Returns the address index of the change address, or `None` if no transparent output of
+/// `pczt` pays an internal address of the account.
+///
+/// Returns [`Error::DataSource`] if more than one transparent output pays an internal address
+/// of the account, from [`WalletWrite::expose_internal_addresses`]. The wallet is then left
+/// unchanged.
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+pub fn expose_pczt_change<DbT>(
+    wallet_db: &mut DbT,
+    account_id: <DbT as WalletRead>::AccountId,
+    pczt: &pczt::Pczt,
+) -> Result<Option<NonHardenedChildIndex>, PcztWalletErrT<DbT>>
+where
+    DbT: WalletWrite,
+{
+    let mut output_addresses = vec![];
+    Updater::new(pczt.clone()).update_transparent_with(|updater| {
+        for output in updater.bundle().outputs() {
+            output_addresses.extend(TransparentAddress::from_script_pubkey(
+                output.script_pubkey(),
+            ));
+        }
+        Ok(())
+    })?;
+
+    Ok(wallet_db
+        .expose_internal_addresses(account_id, &output_addresses)
+        .map_err(Error::DataSource)?
+        .into_iter()
+        .flatten()
+        .next())
+}
+
+/// Returns the redeem script of the address `address` of the ZIP 48 account `fvk` at `path`,
+/// with the key that `cosigner` derives for it and the BIP 32 derivation of that key.
+///
+/// Returns [`PcztError::Zip48CosignerDerivation`] if `cosigner` is not a participant of the
+/// account, or if the account does not derive `address` at `path`.
+#[cfg(all(feature = "pczt", feature = "zip-48"))]
+fn zip48_cosigner_update(
+    fvk: &zip48::FullViewingKey,
+    cosigner: &zip48::AccountPubKey,
+    seed_fingerprint: &SeedFingerprint,
+    path: Zip48AccountAddress,
+    address: &TransparentAddress,
+) -> Result<(zs_script::Redeem, PublicKey, Bip32Derivation), PcztError> {
+    let (_, redeem_script) = fvk.derive_address(path.scope(), path.address_index());
+    let (pubkey, derivation) = fvk
+        .cosigner_bip32_derivation(
+            cosigner,
+            seed_fingerprint,
+            path.scope(),
+            path.address_index(),
+            address,
+            &redeem_script.clone().weaken(),
+        )
+        .map_err(PcztError::Zip48CosignerDerivation)?;
+    Ok((redeem_script, pubkey, derivation))
 }
 
 /// Selects the view produced by [`redact_pczt_for_signer`], according to the
@@ -3890,10 +4733,7 @@ where
     }
 
     #[cfg(feature = "orchard")]
-    let orchard_outputs = (if let Some(bundle) = transaction
-        .orchard_bundle()
-        .and_then(|bundle| bundle.as_vanilla())
-    {
+    let orchard_outputs = (if let Some(bundle) = transaction.orchard_bundle() {
         Some({
             assert_eq!(bundle.actions().len(), orchard_output_info.len());
             bundle
@@ -3926,38 +4766,35 @@ where
     } else {
         #[cfg(feature = "zsa")]
         {
-            transaction
-                .orchard_bundle()
-                .and_then(|bundle| bundle.as_zsa())
-                .map(|bundle| {
-                    assert_eq!(bundle.actions().len(), orchard_output_info.len());
-                    bundle
-                        .actions()
-                        .iter()
-                        .zip(orchard_output_info)
-                        .enumerate()
-                        .filter_map(|(output_index, (action, output_info))| {
-                            output_info.map(|((pczt_recipient, external_address), note)| {
-                                let domain = OrchardZSADomain::for_action(action);
-                                to_sent_transaction_output::<_, _, _, DbT, _>(
-                                    domain,
+            transaction.orchard_zsa_bundle().map(|bundle| {
+                assert_eq!(bundle.actions().len(), orchard_output_info.len());
+                bundle
+                    .actions()
+                    .iter()
+                    .zip(orchard_output_info)
+                    .enumerate()
+                    .filter_map(|(output_index, (action, output_info))| {
+                        output_info.map(|((pczt_recipient, external_address), note)| {
+                            let domain = OrchardZSADomain::for_action(action);
+                            to_sent_transaction_output::<_, _, _, DbT, _>(
+                                domain,
+                                note,
+                                action,
+                                ShieldedPool::Orchard,
+                                output_index,
+                                pczt_recipient,
+                                external_address,
+                                |note| note.value().inner(),
+                                |memo| memo,
+                                |note| Note::Orchard {
                                     note,
-                                    action,
-                                    ShieldedPool::Orchard,
-                                    output_index,
-                                    pczt_recipient,
-                                    external_address,
-                                    |note| note.value().inner(),
-                                    |memo| memo,
-                                    |note| Note::Orchard {
-                                        note,
-                                        pool: orchard::ValuePool::Orchard,
-                                    },
-                                )
-                            })
+                                    pool: orchard::ValuePool::Orchard,
+                                },
+                            )
                         })
-                        .collect::<Result<Vec<_>, _>>()
-                })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
         }
         #[cfg(not(feature = "zsa"))]
         {
@@ -4035,9 +4872,9 @@ where
     let transparent_outputs = transaction
         .transparent_bundle()
         .map(|bundle| {
-            assert_eq!(bundle.vout.len(), transparent_output_info.len());
+            assert_eq!(bundle.vout().len(), transparent_output_info.len());
             bundle
-                .vout
+                .vout()
                 .iter()
                 .zip(transparent_output_info)
                 .enumerate()

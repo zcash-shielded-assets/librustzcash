@@ -5,7 +5,10 @@ pub mod orchard;
 #[cfg(feature = "zsa")]
 pub mod orchard_zsa;
 pub mod sapling;
+#[cfg(feature = "zsa")]
+pub(crate) mod sapling_zsa;
 pub mod sprout;
+pub mod transparent;
 
 pub use self::sprout::JsDescription;
 

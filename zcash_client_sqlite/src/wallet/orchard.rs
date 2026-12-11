@@ -32,8 +32,12 @@ use crate::{
 };
 
 use super::{
-    KeyScope, common::UnspentNoteMeta, get_account, get_account_ref, memo_repr, upsert_address,
+    KeyScope, common::UnspentNoteMeta, get_account, get_account_ref, memo_repr,
+    upsert_address_and_reconcile,
 };
+
+#[cfg(feature = "transparent-inputs")]
+use crate::GapLimits;
 
 pub(crate) fn to_received_note<P: consensus::Parameters>(
     params: &P,
@@ -405,6 +409,7 @@ pub(crate) fn ensure_address<
     params: &P,
     output: &T,
     exposure_height: Option<BlockHeight>,
+    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
 ) -> Result<Option<AddressRef>, SqliteClientError> {
     if output.recipient_key_scope() != Some(Scope::Internal) {
         let account = get_account(conn, params, output.account_id())?
@@ -423,7 +428,7 @@ pub(crate) fn ensure_address<
         let ua = account
             .uivk()
             .address(diversifier_index, UnifiedAddressRequest::ALLOW_ALL)?;
-        upsert_address(
+        upsert_address_and_reconcile(
             conn,
             params,
             account.internal_id(),
@@ -431,6 +436,8 @@ pub(crate) fn ensure_address<
             &ua,
             exposure_height,
             false,
+            #[cfg(feature = "transparent-inputs")]
+            gap_limits,
         )
         .map(Some)
     } else {
@@ -489,6 +496,7 @@ pub(crate) fn parse_note_version(code: i64) -> Option<NoteVersion> {
 /// version is recorded in the `note_version` column but does not influence table selection. This
 /// lets the scanner route its separate Orchard and Ironwood output streams to their respective
 /// tables while the decrypted-transaction path selects the table from the note version.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn put_received_note<
     T: ReceivedOrchardOutput<AccountId = AccountUuid>,
     P: consensus::Parameters,
@@ -500,11 +508,19 @@ pub(crate) fn put_received_note<
     tx_ref: TxRef,
     target_or_mined_height: Option<BlockHeight>,
     spent_in: Option<TxRef>,
+    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
 ) -> Result<AccountRef, SqliteClientError> {
     let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(shielded_pool)?;
 
     let account_id = get_account_ref(conn, output.account_id())?;
-    let address_id = ensure_address(conn, params, output, target_or_mined_height)?;
+    let address_id = ensure_address(
+        conn,
+        params,
+        output,
+        target_or_mined_height,
+        #[cfg(feature = "transparent-inputs")]
+        gap_limits,
+    )?;
     let note_version = output.note().version();
     let mut stmt_upsert_received_note = conn.prepare_cached(&format!(
         "INSERT INTO {table_prefix}_received_notes (
@@ -778,6 +794,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transparent_payment_to_pq_p2sh_receiver_is_an_error() {
+        testing::pool::transparent_payment_to_pq_p2sh_receiver_is_an_error()
+    }
+
+    #[test]
+    fn proposal_to_pq_p2sh_only_address_is_unsupported() {
+        testing::pool::proposal_to_pq_p2sh_only_address_is_unsupported()
+    }
+
+    #[test]
     fn create_to_address_respects_recipient_expiry() {
         testing::pool::create_to_address_respects_recipient_expiry::<OrchardPoolTester>()
     }
@@ -791,6 +817,23 @@ pub(crate) mod tests {
     #[test]
     fn create_pczt_uses_nu7_default_expiry() {
         testing::pool::create_pczt_uses_nu7_default_expiry::<OrchardPoolTester>()
+    }
+
+    #[test]
+    fn proposal_fee_is_fixed_at_its_target_height_across_fee_reduction() {
+        testing::pool::proposal_fee_is_fixed_at_its_target_height_across_fee_reduction::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    fn dust_threshold_follows_marginal_fee_at_target_height() {
+        testing::pool::dust_threshold_follows_marginal_fee_at_target_height::<OrchardPoolTester>()
+    }
+
+    #[test]
+    fn canonical_crossing_fee_follows_marginal_fee_at_target_height() {
+        testing::pool::canonical_crossing_fee_follows_marginal_fee_at_target_height()
     }
 
     #[test]
@@ -984,6 +1027,180 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_orchard() {
+        testing::pool::shield_transparent_to_pool::<OrchardPoolTester>(
+            zcash_protocol::ShieldedPool::Orchard,
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_sapling() {
+        testing::pool::shield_transparent_to_pool::<OrchardPoolTester>(
+            zcash_protocol::ShieldedPool::Sapling,
+        )
+    }
+
+    #[test]
+    #[cfg(all(feature = "transparent-inputs", feature = "orchard"))]
+    fn shield_transparent_to_ironwood() {
+        testing::pool::shield_transparent_to_pool::<OrchardPoolTester>(
+            zcash_protocol::ShieldedPool::Ironwood,
+        )
+    }
+
+    #[test]
+    #[cfg(all(feature = "transparent-inputs", feature = "orchard"))]
+    fn shield_transparent_to_pool_without_receiver_fails() {
+        testing::pool::shield_transparent_to_pool_without_receiver_fails()
+    }
+
+    #[test]
+    #[cfg(all(feature = "pczt-tests", feature = "transparent-inputs"))]
+    fn shield_transparent_to_orchard_via_pczt() {
+        testing::pool::shield_transparent_to_pool_via_pczt::<OrchardPoolTester>(
+            zcash_protocol::ShieldedPool::Orchard,
+        )
+    }
+
+    #[test]
+    #[cfg(all(feature = "pczt-tests", feature = "transparent-inputs"))]
+    fn shield_transparent_to_ironwood_via_pczt() {
+        testing::pool::shield_transparent_to_pool_via_pczt::<OrchardPoolTester>(
+            zcash_protocol::ShieldedPool::Ironwood,
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_with_custom_fee_rule() {
+        testing::pool::shield_transparent_to_pool_with_custom_fee_rule::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_ignores_fee_rule_dust() {
+        testing::pool::shield_transparent_to_pool_ignores_fee_rule_dust::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_refuses_uneconomic_note() {
+        testing::pool::shield_transparent_to_pool_refuses_uneconomic_note::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_everything_reports_unselectable_funds() {
+        testing::pool::shield_transparent_to_pool_everything_reports_unselectable_funds::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_consolidates_source_addresses() {
+        testing::pool::shield_transparent_to_pool_consolidates_source_addresses::<OrchardPoolTester>(
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_threshold_and_dust() {
+        testing::pool::shield_transparent_to_pool_threshold_and_dust::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_counts_locked_and_unconfirmed() {
+        testing::pool::shield_transparent_to_pool_counts_locked_and_unconfirmed::<OrchardPoolTester>(
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_input_cap() {
+        testing::pool::shield_transparent_to_pool_input_cap::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_rejects_foreign_source() {
+        testing::pool::shield_transparent_to_pool_rejects_foreign_source::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(all(feature = "transparent-inputs", feature = "orchard"))]
+    fn shield_transparent_to_pool_follows_ironwood_activation() {
+        testing::pool::shield_transparent_to_pool_follows_ironwood_activation::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_drains_input_cap_across_addresses() {
+        testing::pool::shield_transparent_to_pool_drains_input_cap_across_addresses::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_sums_funds_left_across_addresses() {
+        testing::pool::shield_transparent_to_pool_sums_funds_left_across_addresses::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_one_address_per_transaction() {
+        testing::pool::shield_transparent_to_pool_one_address_per_transaction::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_from_internal_and_ephemeral_addresses() {
+        testing::pool::shield_transparent_to_pool_from_internal_and_ephemeral_addresses::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_reads_source_list_as_set() {
+        testing::pool::shield_transparent_to_pool_reads_source_list_as_set::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_matches_model() {
+        testing::pool::shield_transparent_to_pool_matches_model::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_counts_immature_coinbase() {
+        testing::pool::shield_transparent_to_pool_counts_immature_coinbase::<OrchardPoolTester>()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_checks_everything_against_spent_inputs() {
+        testing::pool::shield_transparent_to_pool_checks_everything_against_spent_inputs::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn shield_transparent_to_pool_checks_inputs_selected_after_read() {
+        testing::pool::shield_transparent_to_pool_checks_inputs_selected_after_read::<
+            OrchardPoolTester,
+        >()
+    }
+
+    #[test]
     fn birthday_in_anchor_shard() {
         testing::pool::birthday_in_anchor_shard::<OrchardPoolTester>()
     }
@@ -1001,6 +1218,20 @@ pub(crate) mod tests {
     #[test]
     fn empty_boundary_blocks_are_checkpointed_and_retained() {
         testing::pool::empty_boundary_blocks_are_checkpointed_and_retained::<OrchardPoolTester>()
+    }
+
+    #[test]
+    fn retained_boundaries_below_window_are_usable_anchors_forward() {
+        testing::pool::retained_boundaries_below_window_are_usable_anchors::<OrchardPoolTester>(
+            zcash_client_backend::data_api::testing::pool::BoundaryScanOrder::Forward,
+        )
+    }
+
+    #[test]
+    fn retained_boundaries_below_window_are_usable_anchors_tip_first() {
+        testing::pool::retained_boundaries_below_window_are_usable_anchors::<OrchardPoolTester>(
+            zcash_client_backend::data_api::testing::pool::BoundaryScanOrder::TipFirst,
+        )
     }
 
     #[test]
@@ -1268,6 +1499,8 @@ pub(crate) mod tests {
             tx_ref,
             None,
             None,
+            #[cfg(feature = "transparent-inputs")]
+            &crate::GapLimits::default(),
         )
         .unwrap();
         super::put_received_note(
@@ -1278,6 +1511,8 @@ pub(crate) mod tests {
             tx_ref,
             None,
             None,
+            #[cfg(feature = "transparent-inputs")]
+            &crate::GapLimits::default(),
         )
         .unwrap();
 
@@ -2321,8 +2556,8 @@ pub(crate) mod tests {
             // recipient. The transaction thus has no wallet-owned outputs: its only connection to
             // the wallet is the Ironwood spend.
             let usk = account.usk();
-            let spend_fvk = FullViewingKey::from(usk.orchard());
-            let orchard_sak = SpendAuthorizingKey::from(usk.orchard());
+            let spend_fvk = FullViewingKey::from(usk.orchard().unwrap());
+            let orchard_sak = SpendAuthorizingKey::from(usk.orchard().unwrap());
 
             let external_sk = OrchardPoolTester::sk(&[0xf5; 32]);
             let external_recipient =
@@ -2982,7 +3217,6 @@ pub(crate) mod tests {
                 prop_assert!(
                     tx.orchard_bundle()
                         .into_iter()
-                        .filter_map(|bundle| bundle.as_vanilla())
                         .flat_map(|bundle| bundle.actions())
                         .any(|action| action.nullifier().to_bytes() == spent_nf),
                     "the Orchard spend must remain in the Orchard bundle",

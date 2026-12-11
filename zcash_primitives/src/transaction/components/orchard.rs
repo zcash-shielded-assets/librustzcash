@@ -1,6 +1,4 @@
 //! Functions for parsing & serialization of Orchard transaction components.
-use crate::encoding::ReadBytesExt;
-
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use corez::io::{self, Read, Write};
@@ -12,18 +10,20 @@ use orchard::{
     Action, Anchor, ValuePool,
     bundle::{Authorization, Authorized, BundleVersion, Flags},
     note::{ExtractedNoteCommitment, Nullifier, TransmittedNoteCiphertext},
-    note_encryption::{ENC_CIPHERTEXT_SIZE, OrchardDomain},
+    note_encryption::{ENC_CIPHERTEXT_SIZE, NoteBytesData, OrchardDomain},
     primitives::redpallas::{self, SigType, Signature, SpendAuth, VerificationKey},
     value::ValueCommitment,
 };
-use zcash_encoding::{Array, CompactSize, Vector};
 use zcash_note_encryption::{EphemeralKeyBytes, OUT_CIPHERTEXT_SIZE};
 use zcash_protocol::{
     consensus::{BranchId, OrchardProtocolRevision},
     value::ZatBalance,
 };
 
-use crate::transaction::Transaction;
+use crate::transaction::bytes::{OrchardActionBytes, OrchardBundleBytes};
+use crate::transaction::bytes::{
+    OrchardSignatureBytes, SighashInfo, V7OrchardAuthBytes, V7OrchardBundleBytes,
+};
 
 pub const FLAG_SPENDS_ENABLED: u8 = 0b0000_0001;
 pub const FLAG_OUTPUTS_ENABLED: u8 = 0b0000_0010;
@@ -85,10 +85,8 @@ pub trait MapAuth<A: Authorization, B: Authorization> {
 
 /// The identity map.
 ///
-/// This can be used with [`TransactionData::map_authorization`] when you want to map the
+/// This can be used with `TransactionData::map_authorization` when you want to map the
 /// authorization of a subset of the transaction's bundles.
-///
-/// [`TransactionData::map_authorization`]: crate::transaction::TransactionData::map_authorization
 impl MapAuth<Authorized, Authorized> for () {
     fn map_spend_auth(
         &self,
@@ -103,54 +101,327 @@ impl MapAuth<Authorized, Authorized> for () {
 }
 
 fn read_bundle<R: Read>(
-    mut reader: R,
+    reader: R,
     bundle_version: Option<BundleVersion>,
 ) -> io::Result<Option<orchard::Bundle<Authorized, ZatBalance>>> {
-    #[allow(clippy::redundant_closure)]
-    let actions_without_auth = Vector::read(&mut reader, |r| read_action_without_auth(r))?;
-    if actions_without_auth.is_empty() {
-        Ok(None)
-    } else {
-        let bundle_version = bundle_version.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Orchard-protocol bundles may not be present in this transaction version \
-                 under the transaction's consensus branch ID",
-            )
-        })?;
-        let flags = read_flags(&mut reader, bundle_version)?;
-        let value_balance = Transaction::read_amount(&mut reader)?;
-        let anchor = read_anchor(&mut reader)?;
-        let proof_bytes = Vector::read(&mut reader, |r| r.read_u8())?;
-        let actions = NonEmpty::from_vec(
-            actions_without_auth
-                .into_iter()
-                .map(|act| act.try_map(|_| read_signature::<_, redpallas::SpendAuth>(&mut reader)))
-                .collect::<Result<Vec<_>, _>>()?,
-        )
-        .expect("A nonzero number of actions was read from the transaction data.");
-        let binding_signature = read_signature::<_, redpallas::Binding>(&mut reader)?;
+    OrchardBundleBytes::read(reader)?
+        .map(|bytes| bytes.into_authorized(bundle_version))
+        .transpose()
+}
 
-        let authorization = orchard::bundle::Authorized::from_parts(
-            orchard::Proof::new(proof_bytes),
-            binding_signature,
-        );
+/// Converts an Orchard-protocol action from its wire representation to its typed form.
+pub(crate) fn effects_from_v7_bytes(
+    bytes: &crate::transaction::bytes::V7OrchardBundleBytes,
+    value_balance: ZatBalance,
+    version: BundleVersion,
+) -> io::Result<orchard::Bundle<orchard::bundle::EffectsOnly, ZatBalance>> {
+    let actions = bytes
+        .actions()
+        .iter()
+        .map(action_from_bytes)
+        .collect::<io::Result<Vec<_>>>()?;
+    let actions = NonEmpty::from_vec(actions)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty Orchard effects"))?;
+    orchard::Bundle::<orchard::bundle::EffectsOnly, _>::from_parts(
+        actions,
+        read_flags(&[bytes.flags()][..], version)?,
+        value_balance,
+        None,
+        orchard::bundle::EffectsOnly,
+        version,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
-        // `try_from_parts` rejects a proof whose length is not the canonical size for the number
-        // of actions, preventing a proof padded with arbitrary data (GHSA-2x4w-pxqw-58v9). Proof
-        // size is enforced for every version except the historical pre-NU6.2 Orchard pool
-        // ([`BundleVersion::orchard_insecure_v1`]); see the `bundle_version` chosen by the caller.
-        orchard::Bundle::try_from_parts(
-            actions,
-            flags,
-            value_balance,
-            anchor,
-            authorization,
-            bundle_version,
-        )
-        .map(Some)
+pub(crate) fn action_from_bytes(action: &OrchardActionBytes) -> io::Result<Action<()>> {
+    let cv_net = read_value_commitment(&mut &action.cv()[..])?;
+    let nf_old = read_nullifier(&mut &action.nullifier()[..])?;
+    let rk = read_verification_key(&mut &action.rk()[..])?;
+    let cmx = read_cmx(&mut &action.cmx()[..])?;
+    let encrypted_note = TransmittedNoteCiphertext {
+        epk_bytes: *action.ephemeral_key(),
+        enc_ciphertext: NoteBytesData(*action.enc_ciphertext()),
+        out_ciphertext: *action.out_ciphertext(),
+    };
+
+    Action::from_parts(nf_old, rk, cmx, encrypted_note, cv_net, ())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Converts an Orchard-protocol action from its typed form to its wire representation.
+fn action_to_bytes(
+    action: &Action<<Authorized as Authorization>::SpendAuth>,
+) -> OrchardActionBytes {
+    let note = action.encrypted_note();
+    OrchardActionBytes::from_parts(
+        action.cv_net().to_bytes(),
+        action.nullifier().to_bytes(),
+        <[u8; 32]>::from(action.rk()),
+        action.cmx().to_bytes(),
+        note.epk_bytes,
+        note.enc_ciphertext.0,
+        note.out_ciphertext,
+    )
+}
+
+/// Converts a version 5 or 6 Orchard-protocol bundle from its wire representation to its typed
+/// form.
+///
+/// `bundle_version` fixes the flag-byte grammar and circuit generation for the consensus branch
+/// the transaction is in. It is `None` when the pool is not supported under that branch, in which
+/// case a non-empty bundle is rejected.
+///
+/// # Errors
+///
+/// Returns an error if the bundle is empty, if the pool is not supported under the supplied
+/// bundle version, or if a field is invalid.
+pub(crate) fn bundle_from_bytes(
+    bytes: &OrchardBundleBytes,
+    bundle_version: Option<BundleVersion>,
+) -> io::Result<orchard::Bundle<Authorized, ZatBalance>> {
+    bundle_from_bytes_with_proof(bytes, bundle_version, || bytes.proof().to_vec())
+}
+
+/// Interprets a bundle using the supplied proof buffer after validating its fields.
+pub(crate) fn bundle_from_bytes_with_proof(
+    bytes: &OrchardBundleBytes,
+    bundle_version: Option<BundleVersion>,
+    proof: impl FnOnce() -> Vec<u8>,
+) -> io::Result<orchard::Bundle<Authorized, ZatBalance>> {
+    if bytes.actions().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an empty Orchard-protocol bundle has no typed representation",
+        ));
     }
+
+    let bundle_version = bundle_version.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Orchard-protocol bundles may not be present in this transaction version \
+             under the transaction's consensus branch ID",
+        )
+    })?;
+    let flags = read_flags(&mut &[bytes.flags()][..], bundle_version)?;
+    let anchor = read_anchor(&mut &bytes.anchor()[..])?;
+
+    let actions = bytes
+        .actions()
+        .iter()
+        .zip(bytes.spend_auth_sigs().iter())
+        .map(|(action, sig)| {
+            let action = action_from_bytes(action)?;
+            action.try_map(|_| read_signature::<_, redpallas::SpendAuth>(&mut &sig[..]))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let actions =
+        NonEmpty::from_vec(actions).expect("a non-empty action list has a typed representation");
+
+    let binding_signature = read_signature::<_, redpallas::Binding>(&mut &bytes.binding_sig()[..])?;
+    let authorization = Authorized::from_parts(orchard::Proof::new(proof()), binding_signature);
+
+    // `try_from_parts` rejects a proof whose length is not the canonical size for the number of
+    // actions, preventing a proof padded with arbitrary data (GHSA-2x4w-pxqw-58v9). Proof size is
+    // enforced for every version except the historical pre-NU6.2 Orchard pool
+    // ([`BundleVersion::orchard_insecure_v1`]); see the `bundle_version` chosen by the caller.
+    orchard::Bundle::try_from_parts(
+        actions,
+        flags,
+        value_balance_from_raw(bytes.value_balance())?,
+        anchor,
+        authorization,
+        bundle_version,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Converts a version 5 or 6 Orchard-protocol bundle from its typed form to its wire
+/// representation.
+pub(crate) fn bundle_to_bytes(
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<OrchardBundleBytes> {
+    OrchardBundleBytes::from_parts(
+        bundle.actions().iter().map(action_to_bytes).collect(),
+        bundle.flag_byte(),
+        i64::from_le_bytes(bundle.value_balance().to_i64_le_bytes()),
+        bundle.anchor().to_bytes(),
+        bundle.authorization().proof().as_ref().to_vec(),
+        bundle
+            .actions()
+            .iter()
+            .map(|action| <[u8; 64]>::from(action.authorization()))
+            .collect(),
+        <[u8; 64]>::from(bundle.authorization().binding_signature()),
+    )
+}
+
+/// Converts a version 7 Orchard-protocol bundle from its wire representation to its typed form.
+///
+/// The value balance is not part of the v7 bundle encoding; it lives in `mValuePoolDeltas` and is
+/// supplied by the caller. `bundle_version` fixes the flag-byte grammar and circuit generation for
+/// the consensus branch the transaction is in.
+///
+/// # Errors
+///
+/// Returns an error if the bundle has no authorizing data, if a signature uses a sighash variant
+/// other than 0, if the pool is not supported under the supplied bundle version, if
+/// `bundle_version` is not [`BundleVersion::orchard_v3`] or [`BundleVersion::ironwood_v3`], or if a
+/// field is invalid.
+pub(crate) fn v7_bundle_from_bytes(
+    effects: &V7OrchardBundleBytes,
+    auth: &V7OrchardAuthBytes,
+    value_balance: ZatBalance,
+    bundle_version: Option<BundleVersion>,
+) -> io::Result<orchard::Bundle<Authorized, ZatBalance>> {
+    v7_bundle_from_bytes_with_proof(effects, auth, value_balance, bundle_version, || {
+        auth.proof().to_vec()
+    })
+}
+
+/// Interprets a v7 bundle using the supplied proof buffer after validating its fields.
+pub(crate) fn v7_bundle_from_bytes_with_proof(
+    effects: &V7OrchardBundleBytes,
+    auth: &V7OrchardAuthBytes,
+    value_balance: ZatBalance,
+    bundle_version: Option<BundleVersion>,
+    proof: impl FnOnce() -> Vec<u8>,
+) -> io::Result<orchard::Bundle<Authorized, ZatBalance>> {
+    if effects.actions().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an empty Orchard-protocol bundle has no typed representation",
+        ));
+    }
+
+    if effects.actions().is_empty() != auth.anchor().is_none()
+        || auth.spend_auth_sigs().len() != effects.actions().len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Orchard authorizing fields do not correspond to effecting fields",
+        ));
+    }
+
+    let binding_sig = auth.binding_sig().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "v7 Orchard-protocol effecting data has no authorizing data",
+        )
+    })?;
+    if !matches!(binding_sig.sighash_info(), SighashInfo::V0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported Orchard binding signature sighash variant",
+        ));
+    }
+
+    let bundle_version = bundle_version.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Orchard-protocol bundles may not be present in this transaction version \
+             under the transaction's consensus branch ID",
+        )
+    })?;
+    check_v7_bundle_version(bundle_version)?;
+    let flags = read_flags(&mut &[effects.flags()][..], bundle_version)?;
+    let anchor = auth.anchor().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "v7 Orchard-protocol authorizing data has no anchor",
+        )
+    })?;
+    let anchor = read_anchor(&mut &anchor[..])?;
+
+    let actions = effects
+        .actions()
+        .iter()
+        .zip(auth.spend_auth_sigs().iter())
+        .map(|(action, sig)| {
+            if !matches!(sig.sighash_info(), SighashInfo::V0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported Orchard spend authorization sighash variant",
+                ));
+            }
+            let action = action_from_bytes(action)?;
+            action.try_map(|_| read_signature::<_, redpallas::SpendAuth>(&mut &sig.signature()[..]))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let actions =
+        NonEmpty::from_vec(actions).expect("a non-empty action list has a typed representation");
+
+    let binding_signature =
+        read_signature::<_, redpallas::Binding>(&mut &binding_sig.signature()[..])?;
+    let authorization = Authorized::from_parts(orchard::Proof::new(proof()), binding_signature);
+
+    orchard::Bundle::try_from_parts(
+        actions,
+        flags,
+        value_balance,
+        anchor,
+        authorization,
+        bundle_version,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Converts a version 7 Orchard-protocol bundle from its typed form to its wire representation.
+///
+/// Returns `InvalidInput` for a bundle version that v7 cannot represent: the format supports
+/// exactly `orchard_v3()` and `ironwood_v3()`, whose flag-byte grammars differ from the earlier
+/// versions.
+pub(crate) fn v7_bundle_to_bytes(
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<(V7OrchardBundleBytes, V7OrchardAuthBytes)> {
+    check_v7_bundle_version(bundle.bundle_version())?;
+    let effects = V7OrchardBundleBytes::from_parts(
+        bundle.actions().iter().map(action_to_bytes).collect(),
+        bundle.flag_byte(),
+    );
+    let auth = V7OrchardAuthBytes::from_parts(
+        Some(bundle.anchor().to_bytes()),
+        bundle.authorization().proof().as_ref().to_vec(),
+        bundle
+            .actions()
+            .iter()
+            .map(|action| {
+                OrchardSignatureBytes::from_parts(
+                    SighashInfo::V0,
+                    <[u8; 64]>::from(action.authorization()),
+                )
+            })
+            .collect(),
+        Some(OrchardSignatureBytes::from_parts(
+            SighashInfo::V0,
+            <[u8; 64]>::from(bundle.authorization().binding_signature()),
+        )),
+    );
+    Ok((effects, auth))
+}
+
+/// Rejects bundle versions that the v7 transaction format cannot represent.
+///
+/// v7 has exactly two Orchard-protocol bundle slots with fixed versions: the Orchard slot
+/// ([`BundleVersion::orchard_v3`]) and the Ironwood slot ([`BundleVersion::ironwood_v3`]). An
+/// earlier version would (de)serialize the flag byte with the wrong cross-address (bit 2)
+/// semantics.
+fn check_v7_bundle_version(bundle_version: BundleVersion) -> io::Result<()> {
+    if bundle_version == BundleVersion::orchard_v3()
+        || bundle_version == BundleVersion::ironwood_v3()
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "v7 Orchard bundles require orchard_v3 or ironwood_v3",
+        ))
+    }
+}
+
+/// Converts a raw signed 64-bit value balance into the monetary domain.
+fn value_balance_from_raw(value: i64) -> io::Result<ZatBalance> {
+    ZatBalance::from_i64(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "valueBalance out of range"))
 }
 
 /// Returns the [`BundleVersion`] in effect for the given Orchard-protocol value pool
@@ -176,30 +447,18 @@ pub fn bundle_version_for_branch(
             OrchardProtocolRevision::InsecureV1 => BundleVersion::orchard_insecure_v1(),
             OrchardProtocolRevision::V2 => BundleVersion::orchard_v2(),
             OrchardProtocolRevision::V3 => BundleVersion::orchard_v3(),
-            OrchardProtocolRevision::ZSA => {
-                #[cfg(feature = "zsa")]
-                {
-                    BundleVersion::orchard_zsa()
-                }
-                #[cfg(not(feature = "zsa"))]
-                {
-                    return None;
-                }
-            }
+            #[cfg(feature = "zsa")]
+            OrchardProtocolRevision::ZSA => BundleVersion::orchard_zsa(),
+            #[cfg(not(feature = "zsa"))]
+            OrchardProtocolRevision::ZSA => return None,
         }),
         ValuePool::Ironwood => match revision {
             OrchardProtocolRevision::InsecureV1 | OrchardProtocolRevision::V2 => None,
             OrchardProtocolRevision::V3 => Some(BundleVersion::ironwood_v3()),
-            OrchardProtocolRevision::ZSA => {
-                #[cfg(feature = "zsa")]
-                {
-                    Some(BundleVersion::ironwood_zsa())
-                }
-                #[cfg(not(feature = "zsa"))]
-                {
-                    None
-                }
-            }
+            #[cfg(feature = "zsa")]
+            OrchardProtocolRevision::ZSA => Some(BundleVersion::ironwood_zsa()),
+            #[cfg(not(feature = "zsa"))]
+            OrchardProtocolRevision::ZSA => None,
         },
     }
 }
@@ -226,17 +485,15 @@ pub fn read_v5_bundle<R: Read>(
 /// two Orchard-bundle slots: the Orchard slot ([`BundleVersion::orchard_v3`]) and the Ironwood
 /// slot ([`BundleVersion::ironwood_v3`]). A pre-NU6.3 version would (de)serialize the flag byte
 /// with the wrong cross-address (bit 2) semantics.
-fn check_v6_bundle_version(bundle_version: BundleVersion) -> io::Result<()> {
-    // ZSA (Zsa) uses V6 tx format with V2 orchard protocol revision.
-    if bundle_version == BundleVersion::orchard_v2()
-        || bundle_version == BundleVersion::orchard_v3()
+pub(crate) fn check_v6_bundle_version(bundle_version: BundleVersion) -> io::Result<()> {
+    if bundle_version == BundleVersion::orchard_v3()
         || bundle_version == BundleVersion::ironwood_v3()
     {
         Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "v6 Orchard bundles require orchard_v2, orchard_v3, or ironwood_v3",
+            "v6 Orchard bundles require orchard_v3 or ironwood_v3",
         ))
     }
 }
@@ -254,6 +511,30 @@ pub fn read_v6_bundle<R: Read>(
     pool: ValuePool,
 ) -> io::Result<Option<orchard::Bundle<Authorized, ZatBalance>>> {
     read_bundle(reader, bundle_version_for_branch(consensus_branch_id, pool))
+}
+
+/// Writes the effecting data for an Orchard bundle in v7 format.
+///
+/// Returns `InvalidInput` unless the bundle version is `orchard_v3()` or `ironwood_v3()`.
+/// [ZIP 248 §Orchard Effecting Data](https://zips.z.cash/zip-0248#orchard-effecting-data)
+pub fn write_v7_effects<W: Write>(
+    writer: W,
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<()> {
+    v7_bundle_to_bytes(bundle)?.0.write_effects(writer)
+}
+
+/// Writes the authorizing data for an Orchard bundle in v7 format.
+/// [ZIP 248 §Orchard Authorizing Data](https://zips.z.cash/zip-0248#orchard-authorizing-data)
+///
+/// Each spend auth sig and the binding sig are prefixed with a `sighashInfo`
+/// (version 0: `[0x01, 0x00]`). Returns `InvalidInput` unless the bundle version is
+/// `orchard_v3()` or `ironwood_v3()`.
+pub fn write_v7_auth<W: Write>(
+    writer: W,
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<()> {
+    v7_bundle_to_bytes(bundle)?.1.write_auth(writer)
 }
 
 pub fn read_value_commitment<R: Read>(mut reader: R) -> io::Result<ValueCommitment> {
@@ -307,20 +588,17 @@ pub fn read_cmx<R: Read>(mut reader: R) -> io::Result<ExtractedNoteCommitment> {
 pub fn read_note_ciphertext<R: Read>(
     mut reader: R,
 ) -> io::Result<TransmittedNoteCiphertext<OrchardDomain>> {
-    use zcash_note_encryption::note_bytes::NoteBytesData;
-    let mut epk_bytes = [0u8; 32];
-    let mut enc_ciphertext = NoteBytesData([0u8; orchard::note_encryption::ENC_CIPHERTEXT_SIZE]); // TODO: use ENC_CIPHERTEXT_SIZE constant for ZSA compat
-    let mut out_ciphertext = [0u8; 80];
+    let mut tnc = TransmittedNoteCiphertext::<OrchardDomain> {
+        epk_bytes: [0u8; 32],
+        enc_ciphertext: NoteBytesData([0u8; ENC_CIPHERTEXT_SIZE]),
+        out_ciphertext: [0u8; OUT_CIPHERTEXT_SIZE],
+    };
 
-    reader.read_exact(&mut epk_bytes)?;
-    reader.read_exact(enc_ciphertext.as_mut())?;
-    reader.read_exact(&mut out_ciphertext)?;
+    reader.read_exact(&mut tnc.epk_bytes)?;
+    reader.read_exact(&mut tnc.enc_ciphertext.0)?;
+    reader.read_exact(&mut tnc.out_ciphertext)?;
 
-    Ok(TransmittedNoteCiphertext {
-        epk_bytes,
-        enc_ciphertext,
-        out_ciphertext,
-    })
+    Ok(tnc)
 }
 
 pub fn read_action_without_auth<R: Read>(mut reader: R) -> io::Result<Action<()>> {
@@ -354,40 +632,6 @@ pub fn read_signature<R: Read, T: SigType>(mut reader: R) -> io::Result<Signatur
     Ok(Signature::from(bytes))
 }
 
-fn write_bundle<W: Write>(
-    bundle: Option<&orchard::Bundle<Authorized, ZatBalance>>,
-    mut writer: W,
-) -> io::Result<()> {
-    if let Some(bundle) = &bundle {
-        Vector::write_nonempty(&mut writer, bundle.actions(), |w, a| {
-            write_action_without_auth(w, a)
-        })?;
-
-        // The flag byte is encoded under the bundle's own `BundleVersion`, which is infallible:
-        // a `Bundle` is only ever constructed with flags representable under its version.
-        writer.write_all(&[bundle.flag_byte()])?;
-        writer.write_all(&bundle.value_balance().to_i64_le_bytes())?;
-        writer.write_all(&bundle.anchor().to_bytes())?;
-        Vector::write(
-            &mut writer,
-            bundle.authorization().proof().as_ref(),
-            |w, b| w.write_all(&[*b]),
-        )?;
-        Array::write(
-            &mut writer,
-            bundle.actions().iter().map(|a| a.authorization()),
-            |w, auth| w.write_all(&<[u8; 64]>::from(*auth)),
-        )?;
-        writer.write_all(&<[u8; 64]>::from(
-            bundle.authorization().binding_signature(),
-        ))?;
-    } else {
-        CompactSize::write(&mut writer, 0)?;
-    }
-
-    Ok(())
-}
-
 /// Writes an [`orchard::Bundle`] in the v5 transaction format.
 ///
 /// The Orchard flag byte is encoded under the bundle's own [`BundleVersion`]; an Orchard bundle
@@ -396,7 +640,22 @@ pub fn write_v5_bundle<W: Write>(
     bundle: Option<&orchard::Bundle<Authorized, ZatBalance>>,
     writer: W,
 ) -> io::Result<()> {
-    write_bundle(bundle, writer)
+    match bundle {
+        Some(bundle) => OrchardBundleBytes::write_components(
+            writer,
+            bundle.actions().iter().map(action_to_bytes),
+            bundle.flag_byte(),
+            i64::from(*bundle.value_balance()),
+            &bundle.anchor().to_bytes(),
+            bundle.authorization().proof().as_ref(),
+            bundle
+                .actions()
+                .iter()
+                .map(|action| <[u8; 64]>::from(action.authorization())),
+            &<[u8; 64]>::from(bundle.authorization().binding_signature()),
+        ),
+        None => OrchardBundleBytes::write_opt(writer, None),
+    }
 }
 
 /// Writes an [`orchard::Bundle`] in the v6 transaction format. The bundle's own
@@ -409,7 +668,7 @@ pub fn write_v6_bundle<W: Write>(
     if let Some(bundle) = bundle {
         check_v6_bundle_version(bundle.bundle_version())?;
     }
-    write_bundle(bundle, writer)
+    write_v5_bundle(bundle, writer)
 }
 
 pub fn write_value_commitment<W: Write>(mut writer: W, cv: &ValueCommitment) -> io::Result<()> {
@@ -436,7 +695,7 @@ pub fn write_note_ciphertext<W: Write>(
     nc: &TransmittedNoteCiphertext<OrchardDomain>,
 ) -> io::Result<()> {
     writer.write_all(&nc.epk_bytes)?;
-    writer.write_all(nc.enc_ciphertext.as_ref())?;
+    writer.write_all(&nc.enc_ciphertext.0)?;
     writer.write_all(&nc.out_ciphertext)
 }
 
@@ -460,12 +719,9 @@ pub mod testing {
         Authorized, Bundle, BundleVersion, Flags,
         testing::{self as t_orch},
     };
-    use zcash_protocol::{
-        consensus::BranchId,
-        value::{ZatBalance, testing::arb_zat_balance},
-    };
+    use zcash_protocol::value::{ZatBalance, testing::arb_zat_balance};
 
-    use crate::transaction::{OrchardBundle, TxVersion};
+    use crate::transaction::TxVersion;
 
     prop_compose! {
         pub fn arb_bundle(n_actions: usize)(
@@ -478,43 +734,33 @@ pub mod testing {
         }
     }
 
-    pub fn arb_bundle_for_branch(
+    pub fn arb_bundle_for_version(
         v: TxVersion,
-        branch_id: BranchId,
-    ) -> impl Strategy<Value = Option<OrchardBundle<Authorized>>> {
-        if branch_id == BranchId::Zsa {
-            // The existing arbitrary-action generator produces OrchardDomain
-            // ciphertexts. Do not mislabel those as OrchardZSADomain bundles.
-            // A domain-correct ZSA action generator can replace this empty
-            // strategy when one is available.
-            Just(()).prop_map(|()| None).boxed()
-        } else if v.has_orchard() {
+    ) -> impl Strategy<Value = Option<Bundle<Authorized, ZatBalance>>> {
+        if v.has_orchard() {
             // The Orchard slot uses `orchard_v3()` in a v6 transaction (cross-address forbidden)
             // and `orchard_v2()` in a v5 transaction; the Ironwood slot is generated separately by
-            // `arb_ironwood_bundle_for_branch`.
+            // `arb_ironwood_bundle_for_version`.
             let bundle_version = orchard_bundle_version(v);
             (1usize..100)
                 .prop_flat_map(move |n| {
-                    prop::option::of(arb_bundle(n).prop_map(move |b| {
-                        OrchardBundle::OrchardVanilla(rebuild_with_version(b, bundle_version))
-                    }))
+                    prop::option::of(
+                        arb_bundle(n).prop_map(move |b| rebuild_with_version(b, bundle_version)),
+                    )
                 })
                 .boxed()
         } else {
-            Just(()).prop_map(|()| None).boxed()
+            Just(None).boxed()
         }
     }
 
-    /// Generates Ironwood bundles for the v6 transaction format outside NU7.
-    ///
-    /// Unlike the Orchard v6 pool, the Ironwood pool ([`BundleVersion::ironwood_v3`]) permits
-    /// cross-address transfers, so this exercises the Ironwood serialization path the Orchard
-    /// generator cannot. NU7 uses the issuance slot instead of Ironwood.
-    pub fn arb_ironwood_bundle_for_branch(
+    /// Generates Ironwood bundles for the v6 transaction format. Unlike the Orchard v6 pool, the
+    /// Ironwood pool ([`BundleVersion::ironwood_v3`]) permits cross-address transfers, so this
+    /// exercises the Ironwood serialization path the Orchard generator cannot.
+    pub fn arb_ironwood_bundle_for_version(
         v: TxVersion,
-        branch_id: BranchId,
     ) -> impl Strategy<Value = Option<Bundle<Authorized, ZatBalance>>> {
-        if v.has_ironwood() && branch_id != BranchId::Zsa {
+        if v.has_ironwood() {
             (1usize..100)
                 .prop_flat_map(|n| {
                     prop::option::of(
@@ -528,18 +774,12 @@ pub mod testing {
         }
     }
 
-    /// The Orchard-slot [`BundleVersion`] for a transaction version: `orchard_v3()` in v6 (where
+    /// The Orchard-slot [`BundleVersion`] for a transaction version: `orchard_v3()` in v6 and v7 (where
     /// the Orchard pool forbids cross-address transfers), `orchard_v2()` otherwise.
     fn orchard_bundle_version(v: TxVersion) -> BundleVersion {
-        if match v {
-            TxVersion::V6 => true,
-            #[cfg(zcash_unstable = "nutachyon")]
-            TxVersion::V7 => true,
-            _ => false,
-        } {
+        if matches!(v, TxVersion::V6 | TxVersion::V7) {
             return BundleVersion::orchard_v3();
         }
-        let _ = v;
         BundleVersion::orchard_v2()
     }
 
@@ -582,9 +822,18 @@ mod tests {
     use super::{
         ACTION_SIZE, ENC_CIPHERTEXT_SIZE, EPHEMERAL_KEY_BYTE_SIZE, NOTE_COMMITMENT_BYTE_SIZE,
         NULLIFIER_BYTE_SIZE, OUT_CIPHERTEXT_SIZE, VALUE_COMMITMENT_BYTE_SIZE,
-        VERIFICATION_KEY_BYTE_SIZE, io, write_action_without_auth, write_cmx,
-        write_note_ciphertext, write_nullifier, write_value_commitment, write_verification_key,
+        VERIFICATION_KEY_BYTE_SIZE, bundle_to_bytes, io, testing::arb_bundle,
+        write_action_without_auth, write_cmx, write_note_ciphertext, write_nullifier,
+        write_value_commitment, write_verification_key,
     };
+
+    use {
+        super::{testing::rebuild_with_version, v7_bundle_to_bytes},
+        orchard::bundle::BundleVersion,
+    };
+
+    /// A single action is sufficient to exercise an allocated proof.
+    const ACTION_COUNT: usize = 1;
 
     // Returns the number of bytes `write` emits.
     fn encoded_len(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> usize {
@@ -594,6 +843,31 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn owned_orchard_conversion_moves_proof(bundle in arb_bundle(ACTION_COUNT)) {
+            let version = bundle.bundle_version();
+            let bytes = bundle_to_bytes(&bundle).unwrap();
+            let expected = bytes.clone();
+            let proof = bytes.proof().as_ptr();
+            let typed = bytes.into_authorized(Some(version)).unwrap();
+            prop_assert_eq!(typed.authorization().proof().as_ref().as_ptr(), proof);
+            prop_assert_eq!(bundle_to_bytes(&typed).unwrap(), expected);
+        }
+
+        #[test]
+        fn owned_v7_orchard_conversion_moves_proof(bundle in arb_bundle(ACTION_COUNT)) {
+            for version in [BundleVersion::orchard_v3(), BundleVersion::ironwood_v3()] {
+                let bundle = rebuild_with_version(bundle.clone(), version);
+                let (effects, auth) = v7_bundle_to_bytes(&bundle).unwrap();
+                let expected = auth.clone();
+                let proof = auth.proof().as_ptr();
+                let typed = auth.into_authorized(&effects, *bundle.value_balance(), Some(version))
+                    .unwrap();
+                prop_assert_eq!(typed.authorization().proof().as_ref().as_ptr(), proof);
+                prop_assert_eq!(v7_bundle_to_bytes(&typed).unwrap(), (effects, expected));
+            }
+        }
+
         /// `ACTION_SIZE` is what callers divide a size budget by to bound an action count, and so
         /// feeds fee estimation: it must equal what the encoder actually writes, not merely what
         /// the constant's own arithmetic says. Measure a real action rather than restating the

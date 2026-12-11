@@ -8,7 +8,7 @@ use {
     orchard::{
         issuance::auth::{IssueAuthSig, IssueValidatingKey, ZSASchnorr},
         issuance::sighash_kind::BIP340IssueAuthSig,
-        issuance::{IssueAction, IssueAuth, IssueBundle, Signed},
+        issuance::{IssueAction, IssueBundle, Signed},
         note::{AssetBase, AssetId, RandomSeed, Rho},
         value::NoteValue,
         {Address, Note},
@@ -178,22 +178,6 @@ pub fn write_note<W: Write>(writer: &mut W, note: &Note) -> io::Result<()> {
     writer.write_all(&note.rho().to_bytes())?;
     writer.write_all(note.rseed().as_bytes())?;
     Ok(())
-}
-
-pub trait MapIssueAuth<A: IssueAuth, B: IssueAuth> {
-    fn map_issue_authorization(&self, a: A) -> B;
-}
-
-/// The identity map.
-///
-/// This can be used with [`TransactionData::map_authorization`] when you want to map the
-/// authorization of a subset of the transaction's bundles.
-///
-/// [`TransactionData::map_authorization`]: crate::transaction::TransactionData::map_authorization
-impl MapIssueAuth<Signed, Signed> for () {
-    fn map_issue_authorization(&self, a: Signed) -> Signed {
-        a
-    }
 }
 
 #[cfg(any(test, feature = "test-dependencies"))]

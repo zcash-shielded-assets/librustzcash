@@ -32,16 +32,16 @@ use {
         CoinbaseFilter, TransactionsInvolvingAddress, TransparentBalances,
         wallet::{
             input_selection::ShieldingSelector, propose_shielding, propose_shielding_coinbase,
-            shield_transparent_funds,
+            propose_shielding_to_pool, shield_transparent_funds,
         },
     },
-    crate::wallet::TransparentAddressMetadata,
+    crate::{data_api::locking::LockRequest, fees::zip317, wallet::TransparentAddressMetadata},
     ::transparent::{
         address::{Script, TransparentAddress},
         bundle::OutPoint,
-        keys::TransparentKeyScope,
     },
-    zcash_keys::keys::transparent::gap_limits::GapLimits,
+    zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits},
+    zcash_protocol::value::BalanceError,
 };
 
 use ::sapling::{
@@ -120,7 +120,7 @@ fn real_test_prover() -> &'static LocalTxProver {
 }
 use crate::{
     data_api::{
-        MaxSpendMode, OutputLockStore, TargetValue,
+        MaxSpendMode, OutputLockStore, PutBlocksError, TargetValue,
         error::{LockError, RewindError},
         wallet::TargetHeight,
     },
@@ -137,6 +137,9 @@ use crate::{
         LockOwner, Note, NoteId, OutputRef, OvkPolicy, ReceivedNote, WalletTransparentOutput,
     },
 };
+
+#[cfg(feature = "zip-48")]
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, zip48};
 
 pub mod pool;
 pub mod sapling;
@@ -1069,6 +1072,17 @@ where
         self.wallet_mut().truncate_to_height(height).unwrap();
         self.latest_block_height = Some(height);
     }
+
+    /// Truncates the block cache to the specified height without touching the wallet, so
+    /// that subsequent `generate_next_block_*` calls extend a divergent chain from that
+    /// height. This is useful for simulating a reorg after rewinding the wallet via
+    /// [`WalletWrite::rewind_to_chain_state`], which performs its own (deeper) truncation
+    /// of wallet data.
+    pub fn truncate_cache_to_height(&mut self, height: BlockHeight) {
+        self.cache.truncate_to_height(height);
+        self.cached_blocks.split_off(&(height + 1));
+        self.latest_block_height = Some(height);
+    }
 }
 
 impl<Cache, DbT, ParamsT> TestState<Cache, DbT, ParamsT>
@@ -1485,6 +1499,54 @@ where
         )
     }
 
+    /// Invokes [`propose_shielding_to_pool`] with the given arguments.
+    ///
+    /// [`propose_shielding_to_pool`]: crate::data_api::wallet::propose_shielding_to_pool
+    #[cfg(feature = "transparent-inputs")]
+    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_shielding_to_pool<FeeRuleT>(
+        &mut self,
+        input_selector: &GreedyInputSelector<DbT>,
+        fee_rule: &FeeRuleT,
+        shielding_threshold: Zatoshis,
+        from_addrs: &[TransparentAddress],
+        account: <DbT as InputSource>::AccountId,
+        to_pool: ShieldedPool,
+        mode: MaxSpendMode,
+        confirmations_policy: ConfirmationsPolicy,
+        output_filter: CoinbaseFilter,
+        lock_inputs: Option<LockRequest>,
+    ) -> Result<
+        Proposal<FeeRuleT, Infallible>,
+        super::wallet::ProposeShieldingErrT<
+            DbT,
+            Infallible,
+            GreedyInputSelector<DbT>,
+            zip317::SingleOutputChangeStrategy<FeeRuleT, DbT>,
+        >,
+    >
+    where
+        FeeRuleT: zip317::Zip317FeeRule + Clone,
+        <FeeRuleT as FeeRule>::Error: From<BalanceError>,
+    {
+        let network = self.network().clone();
+        propose_shielding_to_pool::<_, _, _, Infallible>(
+            self.wallet_mut(),
+            &network,
+            input_selector,
+            fee_rule,
+            shielding_threshold,
+            from_addrs,
+            account,
+            to_pool,
+            mode,
+            confirmations_policy,
+            output_filter,
+            lock_inputs,
+        )
+    }
+
     /// Invokes [`propose_shielding_coinbase`] with the given arguments.
     ///
     /// [`propose_shielding_coinbase`]: crate::data_api::wallet::propose_shielding_coinbase
@@ -1883,6 +1945,7 @@ impl TestBuilder<(), ()> {
         zsa: None,
         orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
         nu7: None,
+        nu8: None,
         #[cfg(zcash_unstable = "nutachyon")]
         nu_tachyon: None,
     };
@@ -2940,9 +3003,7 @@ fn fake_compact_block_from_tx(
     }
 
     #[cfg(feature = "orchard")]
-    if let Some(bundle) = tx.orchard_bundle()
-        && let Some(bundle) = bundle.as_vanilla()
-    {
+    if let Some(bundle) = tx.orchard_bundle() {
         for action in bundle.actions() {
             ctx.actions.push(action.into());
         }
@@ -3371,6 +3432,14 @@ impl WalletRead for MockWalletDb {
         Ok(None)
     }
 
+    #[cfg(feature = "zip-48")]
+    fn get_zip48_full_viewing_key(
+        &self,
+        _account: Self::AccountId,
+    ) -> Result<Option<zip48::FullViewingKey>, Self::Error> {
+        Ok(None)
+    }
+
     fn list_addresses(&self, account: Self::AccountId) -> Result<Vec<AddressInfo>, Self::Error> {
         Ok(self
             .addresses_by_account
@@ -3538,6 +3607,24 @@ impl WalletRead for MockWalletDb {
     }
 
     #[cfg(feature = "transparent-inputs")]
+    fn get_transparent_addresses_metadata(
+        &self,
+        _account: Self::AccountId,
+        addresses: &[TransparentAddress],
+    ) -> Result<Vec<Option<TransparentAddressMetadata>>, Self::Error> {
+        Ok(vec![None; addresses.len()])
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn recognize_internal_addresses(
+        &self,
+        _account: Self::AccountId,
+        addresses: &[TransparentAddress],
+    ) -> Result<Vec<Option<NonHardenedChildIndex>>, Self::Error> {
+        Ok(vec![None; addresses.len()])
+    }
+
+    #[cfg(feature = "transparent-inputs")]
     fn utxo_query_height(&self, _account: Self::AccountId) -> Result<BlockHeight, Self::Error> {
         Ok(BlockHeight::from(0u32))
     }
@@ -3625,6 +3712,18 @@ impl WalletWrite for MockWalletDb {
         todo!()
     }
 
+    #[cfg(feature = "zip-48")]
+    fn import_account_zip48(
+        &mut self,
+        _account_name: &str,
+        _fvk: &zip48::FullViewingKey,
+        _birthday: &AccountBirthday,
+        _key_source: Option<&str>,
+    ) -> Result<Self::Account, <Self as WalletRead>::Error> {
+        // The mock wallet stores no accounts.
+        Err(())
+    }
+
     fn delete_account(
         &mut self,
         _account: <Self as WalletRead>::AccountId,
@@ -3680,7 +3779,7 @@ impl WalletWrite for MockWalletDb {
         &mut self,
         _from_state: &ChainState,
         _blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
-    ) -> Result<(), <Self as WalletRead>::Error> {
+    ) -> Result<(), PutBlocksError<<Self as WalletRead>::Error>> {
         Ok(())
     }
 
@@ -3776,6 +3875,15 @@ impl WalletWrite for MockWalletDb {
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         Err(())
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn expose_internal_addresses(
+        &mut self,
+        _account_id: <Self as WalletRead>::AccountId,
+        addresses: &[TransparentAddress],
+    ) -> Result<Vec<Option<NonHardenedChildIndex>>, <Self as WalletRead>::Error> {
+        Ok(vec![None; addresses.len()])
     }
 
     fn set_transaction_status(

@@ -48,7 +48,11 @@ use super::IronwoodDomain;
 use std::marker::PhantomData;
 
 #[cfg(feature = "transparent-inputs")]
-use transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use {
+    crate::wallet::transparent_address_observations, transparent::address::TransparentAddress,
+    zcash_keys::keys::transparent::TransparentKeyScope,
+    zcash_primitives::transaction::coinbase::is_coinbase,
+};
 
 /// The default number of outputs at which a batch runner immediately flushes a batch.
 pub(crate) const DEFAULT_BATCH_SIZE_THRESHOLD: usize = 200;
@@ -254,24 +258,18 @@ where
         });
 
         #[cfg(feature = "orchard")]
-        let orchard_batch = tx
-            .orchard_bundle()
-            .and_then(|bundle| bundle.as_vanilla())
-            .map(|bundle| {
-                self.orchard
-                    .process_outputs(OrchardDomain::for_action, bundle.actions().iter().cloned())
-            });
+        let orchard_batch = tx.orchard_bundle().map(|bundle| {
+            self.orchard
+                .process_outputs(OrchardDomain::for_action, bundle.actions().iter().cloned())
+        });
 
         #[cfg(all(feature = "orchard", feature = "zsa"))]
-        let orchard_zsa_batch =
-            tx.orchard_bundle()
-                .and_then(|bundle| bundle.as_zsa())
-                .map(|bundle| {
-                    self.orchard_zsa.process_outputs(
-                        OrchardZSADomain::for_action,
-                        bundle.actions().iter().cloned(),
-                    )
-                });
+        let orchard_zsa_batch = tx.orchard_zsa_bundle().map(|bundle| {
+            self.orchard_zsa.process_outputs(
+                OrchardZSADomain::for_action,
+                bundle.actions().iter().cloned(),
+            )
+        });
 
         #[cfg(feature = "orchard")]
         let ironwood_batch = tx.ironwood_bundle().map(|bundle| {
@@ -577,17 +575,12 @@ where
 
         #[cfg(feature = "orchard")]
         let orchard_spends = {
-            let (orchard_spends, orchard_unlinked_nullifiers) = tx
-                .orchard_bundle()
-                .map(|bundle| {
-                    find_spent(
-                        bundle.nullifiers(),
-                        spend_ids.shielded().orchard(),
-                        |nullifier| *nullifier,
-                        WalletSpend::from_parts,
-                    )
-                })
-                .unwrap_or_default();
+            let (orchard_spends, orchard_unlinked_nullifiers) = find_spent(
+                tx.orchard_nullifiers().collect::<Vec<_>>().into_iter(),
+                spend_ids.shielded().orchard(),
+                |nullifier| *nullifier,
+                WalletSpend::from_parts,
+            );
             orchard_nullifier_map.push((tx_index, txid, orchard_unlinked_nullifiers));
             orchard_spends
         };
@@ -616,10 +609,10 @@ where
         #[cfg(feature = "transparent-inputs")]
         let (transparent_spends, unlinked_prevouts) = tx
             .transparent_bundle()
-            .filter(|bundle| !bundle.is_coinbase())
+            .filter(|_| !is_coinbase(&tx))
             .map(|bundle| {
                 find_transparent_spends(
-                    bundle.vin.iter().map(|txin| txin.prevout().clone()),
+                    bundle.vin().iter().map(|txin| txin.prevout().clone()),
                     spend_ids.transparent(),
                 )
             })
@@ -697,7 +690,6 @@ where
         #[cfg(feature = "orchard")]
         let (orchard_outputs, mut orchard_nc) = tx
             .orchard_bundle()
-            .and_then(|bundle| bundle.as_vanilla())
             .map(|bundle| {
                 find_received(
                     height,
@@ -723,7 +715,7 @@ where
         let mut orchard_outputs = orchard_outputs;
 
         #[cfg(all(feature = "orchard", feature = "zsa"))]
-        if let Some(bundle) = tx.orchard_bundle().and_then(|bundle| bundle.as_zsa()) {
+        if let Some(bundle) = tx.orchard_zsa_bundle() {
             let (mut zsa_outputs, mut zsa_nc) = find_received(
                 height,
                 pos_tracker.tx_contains_last_orchard_actions_in_block(&tx),
@@ -792,6 +784,16 @@ where
                 #[cfg(not(feature = "transparent-inputs"))]
                 vec![],
                 transparent_outputs,
+                // A full block carries complete transaction data, so both involvement
+                // directions are observable: the addresses paid by the outputs, and the
+                // addresses the inputs' `scriptSig`s reveal. Addresses the wallet does not
+                // control are recorded too, since a transaction that involves the wallet may
+                // name an address it learns to control only later. Every input of every other
+                // transaction in the block would have to be hashed to derive observations that
+                // are then discarded, so this is computed only once the transaction is known to
+                // involve the wallet.
+                #[cfg(feature = "transparent-inputs")]
+                transparent_address_observations(&tx),
                 sapling_spends,
                 sapling_outputs,
                 #[cfg(feature = "orchard")]
@@ -904,9 +906,8 @@ fn sapling_output_count(tx: &Transaction) -> u32 {
 /// can never contain more than `u32::MAX` actions.
 #[cfg(feature = "orchard")]
 fn orchard_action_count(tx: &Transaction) -> u32 {
-    tx.orchard_bundle().map_or(0, |b| {
-        u32::try_from(b.action_count()).expect("Orchard action count cannot exceed a u32")
-    })
+    u32::try_from(tx.orchard_nullifiers().count())
+        .expect("Orchard action count cannot exceed a u32")
 }
 
 /// Returns the number of Ironwood actions in `tx`.
@@ -946,8 +947,7 @@ impl PositionTracker {
             at_height,
             params.activation_height(NetworkUpgrade::Nu5),
             prior_block_metadata.and_then(|m| m.orchard_tree_size()),
-            vtx.iter()
-                .map(|b| b.tx.orchard_bundle().map_or(0, |bd| bd.action_count())),
+            vtx.iter().map(|b| b.tx.orchard_nullifiers().count()),
             ShieldedPool::Orchard,
         )?;
 
@@ -1060,6 +1060,136 @@ mod tests {
 
     use super::{PositionTracker, tree_sizes_around};
     use crate::scanning::ScanError;
+
+    #[cfg(feature = "transparent-inputs")]
+    use {
+        crate::{
+            data_api::BlockMetadata,
+            scanning::{
+                ScanningKeys, SpendIdentifiers,
+                full::{decrypt_block, scan_block},
+            },
+            wallet::TransparentInvolvement,
+        },
+        nonempty::NonEmpty,
+        std::convert::Infallible,
+        transparent::{
+            address::{Script, TransparentAddress},
+            bundle::{Authorized as TransparentAuthorized, Bundle, OutPoint, TxIn, TxOut},
+        },
+        zcash_keys::keys::transparent::TransparentKeyScope,
+        zcash_primitives::{
+            block::{Block, BlockHash, BlockHeaderData},
+            transaction::{Authorized, TransactionData, TxVersion},
+        },
+        zcash_protocol::{
+            consensus::{BranchId, MAIN_NETWORK},
+            value::Zatoshis,
+        },
+        zcash_script::script,
+    };
+
+    /// Scanning a full block records, for each transaction the wallet is involved in, the
+    /// transparent addresses that transaction's data names — in both directions, since a full
+    /// block carries the `scriptSig`s that an input reveals its address through.
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn scan_block_records_transparent_address_observations() {
+        // A compressed public key encoding, and a P2PKH `scriptSig` revealing it.
+        let mut pubkey = vec![0x02];
+        pubkey.extend_from_slice(&[0x11; 32]);
+        let mut script_sig = vec![71];
+        script_sig.extend_from_slice(&[0x30; 71]);
+        script_sig.push(u8::try_from(pubkey.len()).unwrap());
+        script_sig.extend_from_slice(&pubkey);
+
+        let recipient = TransparentAddress::PublicKeyHash([0x22; 20]);
+        let prevout = OutPoint::new([0x33; 32], 7);
+        let tx = TransactionData::<Authorized>::from_parts(
+            TxVersion::V5,
+            BranchId::Nu5,
+            0,
+            BlockHeight::from(0),
+            Some(
+                Bundle::<TransparentAuthorized, Zatoshis>::from_legacy_parts(
+                    vec![TxIn::from_parts(
+                        prevout.clone(),
+                        Script(script::Code(script_sig)),
+                        0,
+                    )],
+                    vec![TxOut::new(
+                        Zatoshis::const_from_u64(100_000),
+                        Script::from(&recipient.script()),
+                    )],
+                    TransparentAuthorized,
+                ),
+            ),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .expect("transaction data is complete");
+
+        let height = BlockHeight::from(1_000_000);
+        let header = BlockHeaderData {
+            version: 4,
+            prev_block: BlockHash([0; 32]),
+            merkle_root: [0; 32],
+            final_sapling_root: [0; 32],
+            time: 0,
+            bits: 0,
+            nonce: [0; 32],
+            solution: vec![],
+        }
+        .freeze()
+        .unwrap();
+        let block = Block::from_parts(header, NonEmpty::singleton(tx), height);
+
+        let scanning_keys = ScanningKeys::<u32, ()>::empty();
+        let (header, vtx) = decrypt_block(&MAIN_NETWORK, block, &scanning_keys);
+        let scanned = scan_block(
+            &MAIN_NETWORK,
+            height,
+            &header,
+            vtx,
+            &scanning_keys,
+            &SpendIdentifiers::empty(),
+            Some(&BlockMetadata::from_parts(
+                height - 1,
+                BlockHash([0; 32]),
+                Some(0),
+                #[cfg(feature = "orchard")]
+                Some(0),
+                #[cfg(feature = "orchard")]
+                Some(0),
+            )),
+            // The output's recipient is treated as a wallet address, which is what makes the
+            // transaction wallet-involving and so eligible to be observed at all.
+            |addr| {
+                Ok::<_, Infallible>(
+                    (*addr == recipient).then_some((0u32, Some(TransparentKeyScope::EXTERNAL))),
+                )
+            },
+        )
+        .expect("scanning the block succeeds");
+
+        assert_eq!(scanned.transactions().len(), 1);
+        let observations = scanned.transactions()[0].transparent_address_observations();
+
+        // Both directions are observable from complete transaction data.
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].address(), &recipient);
+        assert_eq!(
+            observations[0].involvement(),
+            &TransparentInvolvement::Output(Zatoshis::const_from_u64(100_000))
+        );
+        assert_eq!(
+            observations[1].involvement(),
+            &TransparentInvolvement::Input(prevout)
+        );
+    }
 
     // The behaviour of `tree_sizes_around` is independent of the shielded protocol (the
     // protocol is only echoed back in errors), so these properties are checked for a

@@ -2,9 +2,13 @@ use crate::consensus::{BlockHeight, NetworkType, NetworkUpgrade, OrchardMode, Pa
 
 /// a `LocalNetwork` setup should define the activation heights
 /// of network upgrades. `None` is considered as "not activated"
-/// These heights are not validated. Callers shall initialized
+/// These heights are not validated. Callers shall initialize
 /// them according to the settings used on the Full Nodes they
-/// are connecting to.
+/// are connecting to, and MUST set them in the
+/// [activation order](Parameters#activation-order) that
+/// [`Parameters`] requires: a network upgrade may have an
+/// activation height only if every earlier upgrade has one that
+/// is no greater.
 ///
 /// Example:
 ///     Regtest Zcashd using the following `zcash.conf`
@@ -34,6 +38,7 @@ use crate::consensus::{BlockHeight, NetworkType, NetworkUpgrade, OrchardMode, Pa
 ///         zsa: Some(BlockHeight::from_u32(1)),
 ///         orchard_mode: OrchardMode::Zsa,
 ///         nu7: None,
+///         nu8: None,
 ///         #[cfg(zcash_unstable = "nutachyon")]
 ///         nu_tachyon: Some(BlockHeight::from_u32(1)),
 ///     };
@@ -57,6 +62,10 @@ pub struct LocalNetwork {
     pub orchard_mode: OrchardMode,
     /// The NU7 activation height for this network, or `None` if NU7 never activates.
     pub nu7: Option<BlockHeight>,
+    /// The NU8 activation height for this network, or `None` if NU8 never activates.
+    pub nu8: Option<BlockHeight>,
+    /// The NuTachyon activation height for this network, or `None` if NuTachyon
+    /// never activates.
     #[cfg(zcash_unstable = "nutachyon")]
     pub nu_tachyon: Option<BlockHeight>,
 }
@@ -81,6 +90,7 @@ impl Parameters for LocalNetwork {
             NetworkUpgrade::Nu6_3 => self.nu6_3,
             NetworkUpgrade::Zsa => self.zsa,
             NetworkUpgrade::Nu7 => self.nu7,
+            NetworkUpgrade::Nu8 => self.nu8,
             #[cfg(zcash_unstable = "nutachyon")]
             NetworkUpgrade::NuTachyon => self.nu_tachyon,
         }
@@ -119,6 +129,7 @@ mod tests {
             nu6_3: None,
             zsa: Some(BlockHeight::from_u32(1)),
             nu7: None,
+            nu8: None,
             #[cfg(zcash_unstable = "nutachyon")]
             nu_tachyon: None,
             orchard_mode: OrchardMode::Zsa,
@@ -150,8 +161,9 @@ mod tests {
         let expected_nu6_2 = BlockHeight::from_u32(9);
         let expected_nu6_3 = BlockHeight::from_u32(10);
         let expected_nu7 = BlockHeight::from_u32(11);
+        let expected_nu8 = BlockHeight::from_u32(12);
         #[cfg(zcash_unstable = "nutachyon")]
-        let expected_nu_tachyon = BlockHeight::from_u32(12);
+        let expected_nu_tachyon = BlockHeight::from_u32(13);
 
         let regtest = LocalNetwork {
             overwinter: Some(expected_overwinter),
@@ -167,6 +179,7 @@ mod tests {
             zsa: None,
             orchard_mode: OrchardMode::Normal,
             nu7: Some(expected_nu7),
+            nu8: Some(expected_nu8),
             #[cfg(zcash_unstable = "nutachyon")]
             nu_tachyon: Some(expected_nu_tachyon),
         };
@@ -184,6 +197,10 @@ mod tests {
         // nu7 must not be activated at or below the nu6_3 height
         assert!(!regtest.is_nu_active(NetworkUpgrade::Zsa, expected_nu6_3));
         assert!(!regtest.is_nu_active(NetworkUpgrade::Nu7, expected_nu6_3));
+        assert!(regtest.is_nu_active(NetworkUpgrade::Nu7, expected_nu7));
+        // nu8 must not be activated at or below the nu7 height
+        assert!(!regtest.is_nu_active(NetworkUpgrade::Nu8, expected_nu7));
+        assert!(regtest.is_nu_active(NetworkUpgrade::Nu8, expected_nu8));
         #[cfg(zcash_unstable = "nutachyon")]
         {
             assert!(!regtest.is_nu_active(NetworkUpgrade::NuTachyon, expected_nu6_3));
@@ -204,8 +221,9 @@ mod tests {
         let expected_nu6_2 = BlockHeight::from_u32(9);
         let expected_nu6_3 = BlockHeight::from_u32(10);
         let expected_nu7 = BlockHeight::from_u32(11);
+        let expected_nu8 = BlockHeight::from_u32(12);
         #[cfg(zcash_unstable = "nutachyon")]
-        let expected_nu_tachyon = BlockHeight::from_u32(12);
+        let expected_nu_tachyon = BlockHeight::from_u32(13);
 
         let regtest = LocalNetwork {
             overwinter: Some(expected_overwinter),
@@ -221,6 +239,7 @@ mod tests {
             zsa: None,
             orchard_mode: OrchardMode::Normal,
             nu7: Some(expected_nu7),
+            nu8: Some(expected_nu8),
             #[cfg(zcash_unstable = "nutachyon")]
             nu_tachyon: Some(expected_nu_tachyon),
         };
@@ -270,6 +289,10 @@ mod tests {
             regtest.activation_height(NetworkUpgrade::Nu7),
             Some(expected_nu7)
         );
+        assert_eq!(
+            regtest.activation_height(NetworkUpgrade::Nu8),
+            Some(expected_nu8)
+        );
         #[cfg(zcash_unstable = "nutachyon")]
         assert_eq!(
             regtest.activation_height(NetworkUpgrade::NuTachyon),
@@ -290,8 +313,9 @@ mod tests {
         let expected_nu6_2 = BlockHeight::from_u32(9);
         let expected_nu6_3 = BlockHeight::from_u32(10);
         let expected_nu7 = BlockHeight::from_u32(11);
+        let expected_nu8 = BlockHeight::from_u32(12);
         #[cfg(zcash_unstable = "nutachyon")]
-        let expected_nu_tachyon = BlockHeight::from_u32(12);
+        let expected_nu_tachyon = BlockHeight::from_u32(13);
 
         let regtest = LocalNetwork {
             overwinter: Some(expected_overwinter),
@@ -307,6 +331,7 @@ mod tests {
             zsa: None,
             orchard_mode: OrchardMode::Normal,
             nu7: Some(expected_nu7),
+            nu8: Some(expected_nu8),
             #[cfg(zcash_unstable = "nutachyon")]
             nu_tachyon: Some(expected_nu_tachyon),
         };

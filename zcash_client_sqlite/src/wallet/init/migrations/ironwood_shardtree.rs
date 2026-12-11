@@ -323,6 +323,7 @@ mod tests {
                 zsa: None,
                 orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
                 nu7: None,
+                nu8: None,
                 #[cfg(zcash_unstable = "nutachyon")]
                 nu_tachyon: None,
             },

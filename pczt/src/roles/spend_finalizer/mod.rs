@@ -24,6 +24,10 @@ impl SpendFinalizer {
     ///
     /// The default is [`SighashPolicy::ALL_ONLY`]; see [`SighashPolicy`] for why.
     ///
+    /// Version 7 variant 0 signatures support only `SIGHASH_ALL`. A policy that permits
+    /// it is therefore applied as [`SighashPolicy::ALL_ONLY`]; a policy that does not is
+    /// applied as [`SighashPolicy::EMPTY`], under which every input is refused.
+    ///
     /// This policy governs which signatures are assembled into `script_sig`s; it does not
     /// protect whoever produced them. A partial signature that does not commit to the
     /// whole transaction can be lifted out of the PCZT and used directly, without this
@@ -37,6 +41,10 @@ impl SpendFinalizer {
     }
 
     /// Finalizes the spends of the PCZT.
+    ///
+    /// Version 7 variant 0 transparent signatures support only `SIGHASH_ALL`. A policy
+    /// that permits it is applied as [`SighashPolicy::ALL_ONLY`]; one that does not is
+    /// applied as [`SighashPolicy::EMPTY`], so every input is refused.
     pub fn finalize_spends(self) -> Result<Pczt, Error> {
         let Self {
             pczt,
@@ -51,6 +59,13 @@ impl SpendFinalizer {
             ironwood,
             issue,
         } = pczt;
+
+        // version 7 signs only `SIGHASH_ALL`.
+        let sighash_policy = if crate::is_v7_version(global.tx_version) {
+            crate::roles::v7_sighash_policy(sighash_policy)
+        } else {
+            sighash_policy
+        };
 
         let mut transparent = transparent.into_parsed().map_err(Error::TransparentParse)?;
 
@@ -74,4 +89,202 @@ impl SpendFinalizer {
 pub enum Error {
     TransparentFinalize(transparent::pczt::SpendFinalizerError),
     TransparentParse(transparent::pczt::ParseError),
+}
+
+/// Version 7 variant 0 transparent signatures support only `SIGHASH_ALL`, so the Spend
+/// Finalizer refuses every other sighash type, and refuses everything under a policy that
+/// does not permit `SIGHASH_ALL`.
+#[cfg(test)]
+mod v7_policy_tests {
+    use alloc::{collections::BTreeMap, vec};
+
+    use ::transparent::sighash::{SighashPolicy, SighashType};
+    use ripemd::Ripemd160;
+    use sha2::{Digest, Sha256};
+
+    use super::{Error, SpendFinalizer};
+    use crate::{Pczt, roles::creator::Creator, transparent};
+
+    /// A version 7 PCZT with one signed P2PKH input whose sighash type is `sighash_type`.
+    fn pczt_with_input(sighash_type: SighashType) -> Pczt {
+        let sk = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let pubkey = sk.public_key().serialize();
+        let hash160: [u8; 20] = Ripemd160::digest(Sha256::digest(pubkey)).into();
+
+        let mut script_pubkey = vec![0x76, 0xa9, 0x14];
+        script_pubkey.extend_from_slice(&hash160);
+        script_pubkey.extend_from_slice(&[0x88, 0xac]);
+
+        // 64 signature bytes plus the sighash type byte.
+        let mut signature = vec![0xab; 64];
+        signature.push(sighash_type.encode());
+
+        let mut pczt = Creator::new_v7(100, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        pczt.transparent.inputs.push(transparent::Input {
+            prevout_txid: [1; 32],
+            prevout_index: 0,
+            sequence: None,
+            required_time_lock_time: None,
+            required_height_lock_time: None,
+            script_sig: None,
+            value: 1_000,
+            script_pubkey,
+            redeem_script: None,
+            partial_signatures: BTreeMap::from([(pubkey, signature)]),
+            sighash_type: sighash_type.encode(),
+            bip32_derivation: BTreeMap::new(),
+            ripemd160_preimages: BTreeMap::new(),
+            sha256_preimages: BTreeMap::new(),
+            hash160_preimages: BTreeMap::new(),
+            hash256_preimages: BTreeMap::new(),
+            proprietary: BTreeMap::new(),
+        });
+        pczt.transparent.outputs.push(transparent::Output {
+            value: 500,
+            script_pubkey: vec![0x51],
+            redeem_script: None,
+            bip32_derivation: BTreeMap::new(),
+            user_address: None,
+            proprietary: BTreeMap::new(),
+        });
+        pczt
+    }
+
+    fn assert_rejected(policy: SighashPolicy, sighash_type: SighashType) {
+        assert!(matches!(
+            SpendFinalizer::new(pczt_with_input(sighash_type))
+                .with_sighash_policy(policy)
+                .finalize_spends(),
+            Err(Error::TransparentFinalize(
+                ::transparent::pczt::SpendFinalizerError::DisallowedSighashType(_)
+            ))
+        ));
+    }
+
+    /// A policy excluding `ALL`, built on top of the empty policy.
+    fn non_all_policy() -> SighashPolicy {
+        SighashPolicy::EMPTY.permitting(SighashType::NONE)
+    }
+
+    #[test]
+    fn v7_spend_finalizer_rejects_non_all_sighash_under_any() {
+        assert_rejected(SighashPolicy::ANY, SighashType::NONE);
+    }
+
+    #[test]
+    fn v7_spend_finalizer_rejects_non_all_sighash_under_all_only() {
+        assert_rejected(SighashPolicy::ALL_ONLY, SighashType::NONE);
+    }
+
+    #[test]
+    fn v7_spend_finalizer_rejects_all_sighash_under_empty() {
+        assert_rejected(SighashPolicy::EMPTY, SighashType::ALL);
+    }
+
+    #[test]
+    fn v7_spend_finalizer_rejects_all_sighash_under_non_all_policy() {
+        assert_rejected(non_all_policy(), SighashType::ALL);
+    }
+
+    #[test]
+    fn v7_spend_finalizer_accepts_all_sighash_under_permissive_policy() {
+        for policy in [SighashPolicy::ALL_ONLY, SighashPolicy::ANY] {
+            let pczt = SpendFinalizer::new(pczt_with_input(SighashType::ALL))
+                .with_sighash_policy(policy)
+                .finalize_spends()
+                .unwrap();
+            assert!(pczt.transparent.inputs[0].script_sig.is_some());
+        }
+    }
+}
+
+/// Finalizing spends sets only authorizing data, so it must not change the lock time of
+/// the transaction that the signers committed to.
+#[cfg(all(test, any(feature = "io-finalizer", feature = "signer")))]
+mod lock_time_tests {
+    use alloc::{collections::BTreeMap, vec};
+
+    use ::transparent::sighash::SighashType;
+    use ripemd::Ripemd160;
+    use sha2::{Digest, Sha256};
+    use zcash_protocol::consensus::BranchId;
+
+    use super::SpendFinalizer;
+    use crate::{Pczt, roles::creator::Creator, transparent};
+
+    /// A block height that the input requires as the transaction's lock time.
+    const REQUIRED_HEIGHT: u32 = 1_000;
+
+    /// Adds to `pczt` one P2PKH input that carries a partial signature and requires the
+    /// lock time `REQUIRED_HEIGHT`, and one output.
+    fn with_lock_time_input(mut pczt: Pczt) -> Pczt {
+        let sk = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let pubkey = sk.public_key().serialize();
+        let hash160: [u8; 20] = Ripemd160::digest(Sha256::digest(pubkey)).into();
+
+        let mut script_pubkey = vec![0x76, 0xa9, 0x14];
+        script_pubkey.extend_from_slice(&hash160);
+        script_pubkey.extend_from_slice(&[0x88, 0xac]);
+
+        // The Spend Finalizer does not verify signatures, so placeholder bytes suffice.
+        let mut signature = vec![0xab; 64];
+        signature.push(SighashType::ALL.encode());
+
+        pczt.transparent.inputs.push(transparent::Input {
+            prevout_txid: [1; 32],
+            prevout_index: 0,
+            sequence: None,
+            required_time_lock_time: None,
+            required_height_lock_time: Some(REQUIRED_HEIGHT),
+            script_sig: None,
+            value: 1_000,
+            script_pubkey,
+            redeem_script: None,
+            partial_signatures: BTreeMap::from([(pubkey, signature)]),
+            sighash_type: SighashType::ALL.encode(),
+            bip32_derivation: BTreeMap::new(),
+            ripemd160_preimages: BTreeMap::new(),
+            sha256_preimages: BTreeMap::new(),
+            hash160_preimages: BTreeMap::new(),
+            hash256_preimages: BTreeMap::new(),
+            proprietary: BTreeMap::new(),
+        });
+        pczt.transparent.outputs.push(transparent::Output {
+            value: 500,
+            script_pubkey: vec![0x51],
+            redeem_script: None,
+            bip32_derivation: BTreeMap::new(),
+            user_address: None,
+            proprietary: BTreeMap::new(),
+        });
+        pczt
+    }
+
+    #[test]
+    fn finalizing_spends_keeps_the_lock_time_of_an_input_with_a_required_lock_time() {
+        // NU6.2 selects the v5 transaction format, NU7 selects the v6 format, and
+        // `Creator::new_v7` selects the v7 format.
+        let v5 = Creator::new(BranchId::Nu6_2.into(), 0, 133, Some([0; 32]), Some([0; 32]))
+            .unwrap()
+            .build()
+            .unwrap();
+        let v6 = Creator::new(BranchId::Nu7.into(), 0, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let v7 = Creator::new_v7(0, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for pczt in [v5, v6, v7].map(with_lock_time_input) {
+            let signed = pczt.clone().into_effects().unwrap();
+            assert_eq!(signed.lock_time(), REQUIRED_HEIGHT);
+            let finalized = SpendFinalizer::new(pczt).finalize_spends().unwrap();
+            let extracted = finalized.into_effects().unwrap();
+            assert_eq!(extracted.lock_time(), signed.lock_time());
+        }
+    }
 }

@@ -398,7 +398,6 @@ pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy>(
     #[cfg(feature = "orchard")]
     let orchard_outputs = tx
         .orchard_bundle()
-        .and_then(|bundle| bundle.as_vanilla())
         .into_iter()
         .flat_map(|bundle| {
             decrypt_orchard_protocol_bundle::<OrchardVersion, _>(
@@ -413,7 +412,7 @@ pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy>(
     let mut orchard_outputs = orchard_outputs;
 
     #[cfg(all(feature = "orchard", feature = "zsa"))]
-    if let Some(bundle) = tx.orchard_bundle().and_then(|bundle| bundle.as_zsa()) {
+    if let Some(bundle) = tx.orchard_zsa_bundle() {
         orchard_outputs.extend(decrypt_zsa_bundle(ufvks, bundle));
     }
 
@@ -587,13 +586,12 @@ mod tests {
             BranchId::Nu5,
             0,
             BlockHeight::from_u32(MINED_HEIGHT + 100),
-            #[cfg(feature = "zip-233")]
-            zcash_protocol::value::Zatoshis::ZERO,
             None,
             None,
             Some(bundle),
             None,
         )
+        .unwrap()
         .freeze()
         .expect("the transaction data is well-formed")
     }
@@ -757,13 +755,12 @@ mod tests {
             BranchId::Nu5,
             0,
             BlockHeight::from_u32(MINED_HEIGHT + 100),
-            #[cfg(feature = "zip-233")]
-            zcash_protocol::value::Zatoshis::ZERO,
             None,
             None,
             None,
             Some(bundle),
         )
+        .unwrap()
         .freeze()
         .expect("the transaction data is well-formed")
     }

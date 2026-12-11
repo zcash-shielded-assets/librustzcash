@@ -7,7 +7,8 @@ use {
         proposal::{Step, StepOutput, StepOutputIndex},
     },
     std::convert::Infallible,
-    transparent::{address::TransparentAddress, bundle::OutPoint, keys::TransparentKeyScope},
+    transparent::{address::TransparentAddress, bundle::OutPoint},
+    zcash_keys::keys::transparent::TransparentKeyScope,
     zcash_primitives::transaction::fees::{
         transparent::InputSize, zip317::P2PKH_STANDARD_INPUT_SIZE,
     },
@@ -25,7 +26,7 @@ use std::{
 
 use transparent::bundle::TxOut;
 use zcash_address::{ConversionError, ZcashAddress};
-use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_keys::address::{Address, TransparentReceiver, UnifiedAddress};
 use zcash_primitives::transaction::{
     TxVersion,
     fees::{FeeRule, zip317::P2PKH_STANDARD_OUTPUT_SIZE},
@@ -75,8 +76,10 @@ pub enum InputSelectorError<DbErrT, SelectorErrT, ChangeErrT, N> {
         available: Zatoshis,
         required: Zatoshis,
     },
-    /// The data source does not have enough information to choose an expiry height
-    /// for the transaction.
+    /// The data source has no target height or no anchor height for the transaction:
+    /// [`WalletRead::get_target_and_anchor_heights`] returned `None`.
+    ///
+    /// [`WalletRead::get_target_and_anchor_heights`]: crate::data_api::WalletRead::get_target_and_anchor_heights
     SyncRequired,
 }
 
@@ -892,7 +895,7 @@ impl<DbT> GreedyInputSelector<DbT> {
 /// inputs may occupy. Used to bound both shielding transactions and the transparent gather
 /// for general (non-shielding) transfers.
 #[cfg(feature = "transparent-inputs")]
-fn shielding_max_inputs(block_space_percent: u32) -> usize {
+pub(crate) fn shielding_max_inputs(block_space_percent: u32) -> usize {
     (MAX_BLOCK_BYTES.saturating_mul(block_space_percent as usize) / 100) / P2PKH_STANDARD_INPUT_SIZE
 }
 
@@ -1048,9 +1051,11 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         continue;
                     }
 
-                    if let Some(addr) = addr.transparent() {
+                    // The wallet cannot yet build an output to a post-quantum P2SH
+                    // receiver. An address with no other usable receiver is unsupported.
+                    if let Some(TransparentReceiver::Legacy(taddr)) = addr.transparent() {
                         payment_pools.insert(*idx, PoolType::TRANSPARENT);
-                        transparent_outputs.push(TxOut::new(payment_amount, addr.script().into()));
+                        transparent_outputs.push(TxOut::new(payment_amount, taddr.script().into()));
                         continue;
                     }
 
@@ -1241,7 +1246,13 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             let selected_input_ids = selected_input_ids.cloned().collect::<Vec<_>>();
 
             let wallet_meta = change_strategy
-                .fetch_wallet_meta(wallet_db, account, target_height, &selected_input_ids)
+                .fetch_wallet_meta(
+                    params,
+                    wallet_db,
+                    account,
+                    target_height,
+                    &selected_input_ids,
+                )
                 .map_err(InputSelectorError::DataSource)?;
 
             #[cfg(not(feature = "transparent-inputs"))]
@@ -2194,6 +2205,36 @@ fn build_proposal<FeeRuleT: FeeRule + Clone, NoteRef>(
 }
 
 #[cfg(feature = "transparent-inputs")]
+impl<DbT: InputSource> GreedyInputSelector<DbT> {
+    /// Returns the transparent outputs at `source_addrs` that
+    /// [`ShieldingSelector::propose_shielding`] draws upon: those that `confirmations_policy`,
+    /// `output_filter` and this selector's locked-input policy admit, at most as many as fit in
+    /// its share of a block, the most valuable first.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn shielding_inputs<ChangeErrT>(
+        &self,
+        wallet_db: &DbT,
+        source_addrs: &[TransparentAddress],
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        output_filter: CoinbaseFilter,
+    ) -> Result<
+        Vec<WalletTransparentOutput<()>>,
+        InputSelectorError<DbT::Error, GreedyInputSelectorError, ChangeErrT, Infallible>,
+    > {
+        gather_shielding_inputs::<DbT, ChangeErrT>(
+            wallet_db,
+            source_addrs,
+            target_height,
+            confirmations_policy,
+            output_filter,
+            shielding_max_inputs(self.shielding_block_space_percent),
+            &self.locked_input_policy,
+        )
+    }
+}
+
+#[cfg(feature = "transparent-inputs")]
 impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
     type Error = GreedyInputSelectorError;
     type InputSource = DbT;
@@ -2220,18 +2261,16 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
         ParamsT: consensus::Parameters,
         ChangeT: ChangeStrategy<MetaSource = Self::InputSource>,
     {
-        let mut transparent_inputs = gather_shielding_inputs::<DbT, ChangeT::Error>(
+        let mut transparent_inputs = self.shielding_inputs::<ChangeT::Error>(
             wallet_db,
             source_addrs,
             target_height,
             confirmations_policy,
             output_filter,
-            shielding_max_inputs(self.shielding_block_space_percent),
-            &self.locked_input_policy,
         )?;
 
         let wallet_meta = change_strategy
-            .fetch_wallet_meta(wallet_db, to_account, target_height, &[])
+            .fetch_wallet_meta(params, wallet_db, to_account, target_height, &[])
             .map_err(InputSelectorError::DataSource)?;
 
         let balance = compute_shielding_balance_with_dust_retry::<DbT, ChangeT, ParamsT>(
@@ -2690,7 +2729,7 @@ where
         anchor_height,
         zip318,
         transparent_inputs,
-        &[] as &[TxOut],
+        &[] as &[TxOut<Zatoshis>],
         &sapling::EmptyBundleView,
         #[cfg(feature = "orchard")]
         &empty_orchard_view,
@@ -2958,6 +2997,9 @@ mod greedy_selection_tests {
 
     /// The scenario in which the change strategy names a selected Sapling note as dust.
     mod dust_exclusion {
+        // The fixture is pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+        #![allow(deprecated)]
+
         use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
         use zcash_protocol::value::COIN;
 
@@ -3093,8 +3135,9 @@ mod greedy_selection_tests {
                 &self.fee_rule
             }
 
-            fn fetch_wallet_meta(
+            fn fetch_wallet_meta<P: consensus::Parameters>(
                 &self,
+                _params: &P,
                 _meta_source: &Self::MetaSource,
                 _account: <Self::MetaSource as MetaSource>::AccountId,
                 _target_height: TargetHeight,
@@ -3150,8 +3193,9 @@ mod greedy_selection_tests {
                 &self.fee_rule
             }
 
-            fn fetch_wallet_meta(
+            fn fetch_wallet_meta<P: consensus::Parameters>(
                 &self,
+                _params: &P,
                 _meta_source: &Self::MetaSource,
                 _account: <Self::MetaSource as MetaSource>::AccountId,
                 _target_height: TargetHeight,

@@ -77,7 +77,7 @@ use zcash_client_backend::{
 };
 use zcash_keys::{
     encoding::AddressCodec,
-    keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
+    keys::{UnifiedFullViewingKey, UnifiedSpendingKey, transparent::TransparentKeyScope},
 };
 use zcash_primitives::{block::BlockHash, transaction::Transaction};
 use zcash_protocol::{
@@ -86,7 +86,7 @@ use zcash_protocol::{
 };
 use zip32::fingerprint::SeedFingerprint;
 
-use ::transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use ::transparent::address::TransparentAddress;
 
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, util::Clock};
 use ::zewif::MnemonicLanguage as L;
@@ -1665,9 +1665,7 @@ fn verify_hd_derivation<P: Parameters, S>(
 mod tests {
     use ::transparent::{
         address::Script,
-        bundle as transparent,
         bundle::{Authorized, OutPoint, TxIn, TxOut},
-        keys::{IncomingViewingKey, NonHardenedChildIndex},
     };
     use bip0039::{English, Mnemonic};
     use incrementalmerkletree::Hashable as _;
@@ -1679,7 +1677,10 @@ mod tests {
     };
     use zcash_keys::{
         encoding::AddressCodec,
-        keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
+        keys::{
+            UnifiedFullViewingKey, UnifiedSpendingKey,
+            transparent::{IncomingViewingKey, NonHardenedChildIndex},
+        },
     };
     use zcash_protocol::{consensus, local_consensus::LocalNetwork, value::Zatoshis};
     use zip32::fingerprint::SeedFingerprint;
@@ -1777,6 +1778,7 @@ mod tests {
             zsa: one,
             orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
             nu7: one,
+            nu8: None,
             #[cfg(zcash_unstable = "nutachyon")]
             nu_tachyon: None,
         }
@@ -2496,20 +2498,19 @@ mod tests {
             BranchId::for_height(&TEST_NETWORK, height),
             0,
             height + 100,
-            #[cfg(feature = "zip-233")]
-            Zatoshis::ZERO,
-            Some(transparent::Bundle {
-                vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
-                vout: vec![TxOut::new(
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                vec![TxOut::new(
                     Zatoshis::const_from_u64(value),
                     to.script().into(),
                 )],
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 
@@ -2530,22 +2531,21 @@ mod tests {
             BranchId::for_height(&TEST_NETWORK, height),
             0,
             height + 100,
-            #[cfg(feature = "zip-233")]
-            Zatoshis::ZERO,
-            Some(transparent::Bundle {
-                vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
-                vout: outputs
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                outputs
                     .iter()
                     .map(|(to, value)| {
                         TxOut::new(Zatoshis::const_from_u64(*value), to.script().into())
                     })
                     .collect(),
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 
@@ -2675,6 +2675,7 @@ mod tests {
         // The account's internal (change) transparent address.
         let change_addr = usk
             .transparent()
+            .unwrap()
             .to_account_pubkey()
             .derive_internal_ivk()
             .unwrap()
@@ -2770,20 +2771,19 @@ mod tests {
             BranchId::for_height(params, height),
             0,
             consensus::BlockHeight::from(0),
-            #[cfg(feature = "zip-233")]
-            zcash_protocol::value::Zatoshis::ZERO,
-            Some(transparent::Bundle {
-                vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
-                vout: vec![TxOut::new(
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                vec![TxOut::new(
                     Zatoshis::const_from_u64(value),
                     to.script().into(),
                 )],
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 

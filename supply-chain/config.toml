@@ -34,16 +34,8 @@ audit-as-crates-io = true
 [policy.f4jumble]
 audit-as-crates-io = true
 
-[policy.incrementalmerkletree]
-
-[policy.incrementalmerkletree-testing]
-
-[policy.orchard]
-
 [policy.pczt]
 audit-as-crates-io = true
-
-[policy.shardtree]
 
 [policy.zcash]
 audit-as-crates-io = true
@@ -78,12 +70,8 @@ audit-as-crates-io = true
 [policy.zcash_protocol]
 audit-as-crates-io = true
 
-[policy.zcash_script]
-
 [policy.zcash_transparent]
 audit-as-crates-io = true
-
-[policy.zewif]
 
 [policy.zip321]
 audit-as-crates-io = true
@@ -129,7 +117,7 @@ version = "0.7.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.arti-client]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.asn1-rs]]
@@ -204,6 +192,10 @@ criteria = "safe-to-deploy"
 version = "1.0.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.blake2]]
+version = "0.10.6"
+criteria = "safe-to-deploy"
+
 [[exemptions.blake2b_simd]]
 version = "1.0.1"
 criteria = "safe-to-deploy"
@@ -241,7 +233,7 @@ version = "1.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.caret]]
-version = "0.9.0"
+version = "0.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.cbc]]
@@ -250,10 +242,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
 version = "1.2.17"
-criteria = "safe-to-deploy"
-
-[[exemptions.chacha20]]
-version = "0.10.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.chacha20poly1305]]
@@ -302,10 +290,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.cpufeatures]]
 version = "0.2.11"
-criteria = "safe-to-deploy"
-
-[[exemptions.cpufeatures]]
-version = "0.3.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.criterion]]
@@ -553,11 +537,11 @@ version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.fs-mistrust]]
-version = "0.14.2"
+version = "0.15.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.fslock-guard]]
-version = "0.7.0"
+version = "0.8.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.funty]]
@@ -582,10 +566,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.getrandom]]
 version = "0.2.11"
-criteria = "safe-to-deploy"
-
-[[exemptions.getrandom]]
-version = "0.4.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.getset]]
@@ -702,6 +682,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.inventory]]
 version = "0.3.15"
+criteria = "safe-to-deploy"
+
+[[exemptions.ipnet]]
+version = "2.12.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.itertools]]
@@ -841,7 +825,7 @@ version = "1.18.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.oneshot-fused-workaround]]
-version = "0.6.0"
+version = "0.7.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.ordered-float]]
@@ -1040,24 +1024,12 @@ criteria = "safe-to-deploy"
 version = "0.7.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.rand]]
-version = "0.10.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.rand_chacha]]
 version = "0.10.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.rand_core]]
-version = "0.10.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.rand_jitter]]
 version = "0.6.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.rand_xorshift]]
-version = "0.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rdrand]]
@@ -1093,7 +1065,7 @@ version = "0.10.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.retry-error]]
-version = "0.12.0"
+version = "0.13.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.rfc6979]]
@@ -1165,7 +1137,7 @@ version = "1.0.18"
 criteria = "safe-to-deploy"
 
 [[exemptions.safelog]]
-version = "0.8.2"
+version = "0.9.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.same-file]]
@@ -1177,7 +1149,7 @@ version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.saturating-time]]
-version = "0.3.0"
+version = "0.4.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.schemerz]]
@@ -1265,7 +1237,7 @@ version = "1.0.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.slotmap-careful]]
-version = "0.7.0"
+version = "0.8.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.snafu]]
@@ -1334,10 +1306,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
 version = "3.0.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.sync_wrapper]]
-version = "0.1.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.synstructure]]
@@ -1433,147 +1401,147 @@ version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-async-utils]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-basic-utils]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-bytes]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-cell]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-cert]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-chanmgr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-checkable]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-circmgr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-config]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-config-path]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-consdiff]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-dirclient]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-dircommon]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-dirmgr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-error]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-general-addr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-guardmgr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-hsclient]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-hscrypto]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-key-forge]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-keymgr]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-linkspec]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-llcrypto]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-log-ratelim]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-memquota]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-memquota-cost]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-netdir]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-netdoc]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-persist]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-proto]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-protover]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-relay-selection]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-rtcompat]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-rtmock]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-socksproto]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tor-units]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tower]]
@@ -1620,10 +1588,6 @@ criteria = "safe-to-deploy"
 version = "0.6.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.untrusted]]
-version = "0.9.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.unty]]
 version = "0.0.4"
 criteria = "safe-to-deploy"
@@ -1642,10 +1606,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.walkdir]]
 version = "2.5.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.want]]
-version = "0.3.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasi]]
@@ -1680,12 +1640,8 @@ criteria = "safe-to-deploy"
 version = "0.3.65"
 criteria = "safe-to-run"
 
-[[exemptions.web-time]]
-version = "1.1.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.web-time-compat]]
-version = "0.1.0"
+version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.webpki-roots]]
@@ -1764,12 +1720,12 @@ criteria = "safe-to-deploy"
 version = "0.8.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.zerofrom-derive]]
-version = "0.1.8"
+[[exemptions.zcash_script]]
+version = "0.7.0-pre.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.zeroize]]
-version = "1.9.1"
+[[exemptions.zerofrom-derive]]
+version = "0.1.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.zeroize_derive]]
@@ -1786,6 +1742,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.zerovec-derive]]
 version = "0.11.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.zpq-blake2-160]]
+version = "0.4.0-rc.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd]]

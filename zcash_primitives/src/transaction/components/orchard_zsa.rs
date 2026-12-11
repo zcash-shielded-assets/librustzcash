@@ -10,7 +10,7 @@ use zcash_encoding::{Array, CompactSize, Vector};
 use zcash_protocol::value::ZatBalance;
 
 use crate::encoding::{ReadBytesExt, WriteBytesExt};
-use crate::transaction::Transaction;
+use crate::transaction::OrchardZsaBundle;
 
 fn read_versioned_sig<R: Read, T: SigType>(mut reader: R) -> io::Result<redpallas::Signature<T>> {
     let sighash_info_bytes = Vector::read(&mut reader, |r| r.read_u8())?;
@@ -114,7 +114,10 @@ pub fn read_v6_bundle_zsa<R: Read>(
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no actions"))?;
 
-    let value_balance = Transaction::read_amount(&mut reader)?;
+    let mut value_balance = [0; 8];
+    reader.read_exact(&mut value_balance)?;
+    let value_balance = ZatBalance::from_i64_le_bytes(value_balance)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "valueBalance out of range"))?;
     let binding_sig = read_versioned_sig::<_, Binding>(&mut reader)?;
 
     let authorization =
@@ -133,106 +136,84 @@ pub fn read_v6_bundle_zsa<R: Read>(
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Writes an Orchard bundle in the ZSA V6 transaction format.
-///
-/// `raw_enc_ciphertexts` contains the full 612-byte ZSA enc_ciphertext per action
-/// (as captured during `read_v6_bundle_zsa`), or is empty if not available (e.g.
-/// from the PCZT extraction path). When available, these are used verbatim instead
-/// of zero-padding the 32-byte asset field.
+/// Writes an Orchard bundle in the ZSA transaction format.
 pub fn write_v6_bundle_zsa<W: Write>(
     mut writer: W,
-    bundle: Option<&crate::transaction::OrchardBundle<Authorized>>,
+    bundle: &OrchardZsaBundle<Authorized>,
+) -> io::Result<()> {
+    write_bundle(&mut writer, bundle, |w, _, action| {
+        write_action_fields(&mut *w, action)?;
+        let note = action.encrypted_note();
+        w.write_all(&note.epk_bytes)?;
+        w.write_all(note.enc_ciphertext.as_ref())?;
+        w.write_all(&note.out_ciphertext)
+    })
+}
+
+/// Writes an Orchard bundle that [`read_v6_bundle_zsa`] returned.
+///
+/// `raw_enc_ciphertexts` has the 612-byte note ciphertexts that were returned with it. The
+/// ciphertext of an action that has none there gets a zero asset.
+pub(crate) fn write_v6_stripped_bundle_zsa<W: Write>(
+    mut writer: W,
+    bundle: Option<&orchard::Bundle<Authorized, ZatBalance>>,
     raw_enc_ciphertexts: &[Vec<u8>],
 ) -> io::Result<()> {
-    use crate::transaction::OrchardBundle;
-
-    if let Some(bundle) = bundle {
-        CompactSize::write(&mut writer, 1usize)?; // nActionGroups
-
-        match bundle {
-            OrchardBundle::OrchardVanilla(bundle) => {
-                CompactSize::write(&mut writer, bundle.actions().len())?;
-                for (i, act) in bundle.actions().iter().enumerate() {
-                    let raw_enc = raw_enc_ciphertexts.get(i).map(|v| v.as_slice());
-                    write_action_zsa(&mut writer, act, raw_enc)?;
-                }
-                let flags_byte =
-                    bundle
-                        .flags()
-                        .to_byte(bundle.bundle_version())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "flags not encodable")
-                        })?;
-                writer.write_u8(flags_byte)?;
-                writer.write_all(&bundle.anchor().to_bytes())?;
-                writer.write_u32_le(0)?; // nAGExpiryHeight
-                CompactSize::write(&mut writer, 0usize)?; // burn
-
-                Vector::write(
-                    &mut writer,
-                    bundle.authorization().proof().as_ref(),
-                    |w, b| w.write_u8(*b),
-                )?;
-                Array::write(
-                    &mut writer,
-                    bundle.actions().iter().map(|a| a.authorization()),
-                    |w, auth| write_versioned_sig(w, auth),
-                )?;
-                writer.write_all(&bundle.value_balance().to_i64_le_bytes())?;
-                write_versioned_sig(&mut writer, bundle.authorization().binding_signature())?;
-            }
-            #[cfg(feature = "zsa")]
-            OrchardBundle::OrchardZSA(bundle) => {
-                CompactSize::write(&mut writer, bundle.actions().len())?;
-                for (i, act) in bundle.actions().iter().enumerate() {
-                    let raw_enc = raw_enc_ciphertexts.get(i).map(|v| v.as_slice());
-                    super::orchard::write_value_commitment(&mut writer, act.cv_net())?;
-                    super::orchard::write_nullifier(&mut writer, act.nullifier())?;
-                    super::orchard::write_verification_key(&mut writer, act.rk())?;
-                    super::orchard::write_cmx(&mut writer, act.cmx())?;
-                    let nc = act.encrypted_note();
-                    if let Some(raw_enc) = raw_enc {
-                        writer.write_all(&nc.epk_bytes)?;
-                        writer.write_all(raw_enc)?;
-                        writer.write_all(&nc.out_ciphertext)?;
-                    } else {
-                        writer.write_all(&nc.epk_bytes)?;
-                        writer.write_all(&nc.enc_ciphertext.as_ref()[..84])?;
-                        writer.write_all(&nc.enc_ciphertext.as_ref()[84..])?;
-                        writer.write_all(&nc.out_ciphertext)?;
-                    }
-                }
-                let flags_byte =
-                    bundle
-                        .flags()
-                        .to_byte(bundle.bundle_version())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "flags not encodable")
-                        })?;
-                writer.write_u8(flags_byte)?;
-                writer.write_all(&bundle.anchor().to_bytes())?;
-                writer.write_u32_le(0)?; // nAGExpiryHeight
-                CompactSize::write(&mut writer, 0usize)?; // burn
-
-                Vector::write(
-                    &mut writer,
-                    bundle.authorization().proof().as_ref(),
-                    |w, b| w.write_u8(*b),
-                )?;
-                Array::write(
-                    &mut writer,
-                    bundle.actions().iter().map(|a| a.authorization()),
-                    |w, auth| write_versioned_sig(w, auth),
-                )?;
-                writer.write_all(&bundle.value_balance().to_i64_le_bytes())?;
-                write_versioned_sig(&mut writer, bundle.authorization().binding_signature())?;
-            }
-        }
-    } else {
-        CompactSize::write(&mut writer, 0usize)?;
+    match bundle {
+        Some(bundle) => write_bundle(&mut writer, bundle, |w, i, action| {
+            write_action_zsa(w, action, raw_enc_ciphertexts.get(i).map(|v| v.as_slice()))
+        }),
+        None => CompactSize::write(&mut writer, 0usize),
     }
+}
 
-    Ok(())
+/// Writes a bundle as one action group, with `write_action` for its actions.
+fn write_bundle<W: Write, D: zcash_note_encryption::Domain>(
+    mut writer: W,
+    bundle: &orchard::Bundle<Authorized, ZatBalance, D>,
+    write_action: impl Fn(
+        &mut W,
+        usize,
+        &orchard::Action<redpallas::Signature<SpendAuth>, D>,
+    ) -> io::Result<()>,
+) -> io::Result<()> {
+    CompactSize::write(&mut writer, 1usize)?; // nActionGroups
+    CompactSize::write(&mut writer, bundle.actions().len())?;
+    for (i, action) in bundle.actions().iter().enumerate() {
+        write_action(&mut writer, i, action)?;
+    }
+    let flags_byte = bundle
+        .flags()
+        .to_byte(bundle.bundle_version())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "flags not encodable"))?;
+    writer.write_u8(flags_byte)?;
+    writer.write_all(&bundle.anchor().to_bytes())?;
+    writer.write_u32_le(0)?; // nAGExpiryHeight
+    CompactSize::write(&mut writer, 0usize)?; // burn
+
+    Vector::write(
+        &mut writer,
+        bundle.authorization().proof().as_ref(),
+        |w, b| w.write_u8(*b),
+    )?;
+    Array::write(
+        &mut writer,
+        bundle.actions().iter().map(|a| a.authorization()),
+        |w, auth| write_versioned_sig(w, auth),
+    )?;
+    writer.write_all(&bundle.value_balance().to_i64_le_bytes())?;
+    write_versioned_sig(&mut writer, bundle.authorization().binding_signature())
+}
+
+/// Writes the fields of an action that come before its note ciphertext.
+fn write_action_fields<W: Write, D: zcash_note_encryption::Domain>(
+    mut writer: W,
+    action: &orchard::Action<redpallas::Signature<SpendAuth>, D>,
+) -> io::Result<()> {
+    super::orchard::write_value_commitment(&mut writer, action.cv_net())?;
+    super::orchard::write_nullifier(&mut writer, action.nullifier())?;
+    super::orchard::write_verification_key(&mut writer, action.rk())?;
+    super::orchard::write_cmx(&mut writer, action.cmx())
 }
 
 /// Read a single ZSA action: cv(32) + nf(32) + rk(32) + cmx(32) + epk(32) + enc_ciphertext(612) + out_ciphertext(80)
@@ -284,10 +265,7 @@ fn write_action_zsa<W: Write>(
     act: &orchard::Action<<Authorized as orchard::bundle::Authorization>::SpendAuth>,
     raw_enc_ciphertext: Option<&[u8]>,
 ) -> io::Result<()> {
-    super::orchard::write_value_commitment(&mut writer, act.cv_net())?;
-    super::orchard::write_nullifier(&mut writer, act.nullifier())?;
-    super::orchard::write_verification_key(&mut writer, act.rk())?;
-    super::orchard::write_cmx(&mut writer, act.cmx())?;
+    write_action_fields(&mut writer, act)?;
 
     let nc = act.encrypted_note();
 
