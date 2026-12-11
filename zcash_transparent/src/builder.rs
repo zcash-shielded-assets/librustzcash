@@ -29,9 +29,7 @@ use {
 #[cfg(not(feature = "transparent-inputs"))]
 use {core::marker::PhantomData, zcash_script::Opcode};
 
-#[cfg(feature = "transparent-inputs")]
 mod pq;
-#[cfg(feature = "transparent-inputs")]
 pub use pq::{PqInputError, PqInputInfo, SingleKeyBody};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,7 +42,8 @@ pub enum Error {
     /// A bundle could not be built because a required signing key was missing, or
     /// insufficient keys were provided to meet a multisig threshold.
     MissingSigningKey,
-    /// Staged signing does not support PQ inputs, and PCZT does not support PQ data.
+    /// Staged signing does not support PQ inputs, and PCZT supports only those that spend
+    /// a coin of a single Bonsai key.
     UnsupportedPq,
     /// The number of transaction inputs does not match the number of signing records.
     InputCountMismatch,
@@ -601,11 +600,23 @@ impl<V: fmt::Debug> TransparentBuilder<V> {
 impl<V: Copy> TransparentBuilder<V> {
     /// Builds a bundle containing the given inputs and outputs, for inclusion in a PCZT.
     ///
-    /// Returns [`Error::UnsupportedPq`] if either PQ list is nonempty.
+    /// Returns [`Error::UnsupportedPq`] if a PQ input does not spend a coin of a single
+    /// Bonsai key.
     pub fn build_for_pczt(self) -> Result<Option<pczt::Bundle<V>>, Error> {
-        if self.has_pq() {
-            return Err(Error::UnsupportedPq);
-        }
+        #[cfg(feature = "transparent-inputs")]
+        let pq_inputs = self
+            .pq_inputs
+            .into_iter()
+            .map(|input| pczt::PqInput::from_info(input).ok_or(Error::UnsupportedPq))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(not(feature = "transparent-inputs"))]
+        let pq_inputs = vec![];
+
+        let pq_outputs = self
+            .pq_vout
+            .into_iter()
+            .map(pczt::PqOutput::from_txout)
+            .collect::<Vec<_>>();
 
         #[cfg(feature = "transparent-inputs")]
         let inputs = self
@@ -639,7 +650,11 @@ impl<V: Copy> TransparentBuilder<V> {
         #[cfg(not(feature = "transparent-inputs"))]
         let inputs = vec![];
 
-        if inputs.is_empty() && self.vout.is_empty() {
+        if inputs.is_empty()
+            && self.vout.is_empty()
+            && pq_inputs.is_empty()
+            && pq_outputs.is_empty()
+        {
             Ok(None)
         } else {
             let outputs = self
@@ -658,7 +673,12 @@ impl<V: Copy> TransparentBuilder<V> {
                 })
                 .collect();
 
-            Ok(Some(pczt::Bundle { inputs, outputs }))
+            Ok(Some(pczt::Bundle {
+                inputs,
+                outputs,
+                pq_inputs,
+                pq_outputs,
+            }))
         }
     }
 }
@@ -1526,23 +1546,23 @@ mod pq_tests {
     }
 
     #[test]
-    fn pczt_rejects_pq_outputs_with_or_without_legacy_data() {
+    fn pczt_carries_pq_outputs_with_or_without_legacy_data() {
         for legacy_output in [false, true] {
             let mut builder = TransparentBuilder::empty();
             if legacy_output {
                 builder.add_output(&RECIPIENT, LEGACY_VALUE).unwrap();
             }
             builder.add_pq_output(outputs()[0].clone());
-            assert!(matches!(
-                builder.build_for_pczt(),
-                Err(Error::UnsupportedPq)
-            ));
+            let bundle = builder.build_for_pczt().unwrap().unwrap();
+            assert_eq!(bundle.outputs.len(), usize::from(legacy_output));
+            let effects = bundle.extract_effects().unwrap().unwrap();
+            assert_eq!(effects.pq_outputs(), &outputs()[..1]);
         }
     }
 
     #[cfg(feature = "transparent-inputs")]
     #[test]
-    fn pczt_rejects_pq_inputs_with_or_without_other_data() {
+    fn pczt_rejects_pq_inputs_without_a_single_key_body() {
         for other_data in [false, true] {
             let mut builder = TransparentBuilder::empty();
             builder.add_pq_input(pq_input(0));

@@ -817,7 +817,11 @@ mod tests {
         .build()
         .expect("the creator builds");
 
-        pczt.transparent = crate::transparent::Bundle { inputs, outputs };
+        pczt.transparent = crate::transparent::Bundle {
+            inputs,
+            outputs,
+            ..crate::transparent::EMPTY_BUNDLE
+        };
         pczt
     }
 

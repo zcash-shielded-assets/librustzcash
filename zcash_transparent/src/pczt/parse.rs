@@ -7,7 +7,7 @@ use zcash_script::script;
 
 use crate::sighash::SighashType;
 
-use super::{Bip32Derivation, Bundle, Input, Output};
+use super::{Bip32Derivation, Bundle, Input, Output, PqInput, PqOutput};
 
 /// Maximum size of a script push-value (`LargeValue::MAX_SIZE`, 520 bytes).
 /// `partial_signatures` entries are pushed as single script elements during
@@ -21,7 +21,21 @@ const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 impl<V> Bundle<V> {
     /// Parses a PCZT bundle from its component parts.
     pub fn parse(inputs: Vec<Input<V>>, outputs: Vec<Output<V>>) -> Result<Self, ParseError> {
-        Ok(Self { inputs, outputs })
+        Ok(Self {
+            inputs,
+            outputs,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        })
+    }
+
+    /// Sets the post-quantum inputs and outputs of this bundle.
+    pub fn with_pq(self, pq_inputs: Vec<PqInput<V>>, pq_outputs: Vec<PqOutput<V>>) -> Self {
+        Self {
+            pq_inputs,
+            pq_outputs,
+            ..self
+        }
     }
 }
 
@@ -182,6 +196,10 @@ pub enum ParseError {
     InvalidSighashType,
     /// An invalid `value` was provided.
     InvalidValue,
+    /// A PQ input spends the null outpoint.
+    NullPqPrevout,
+    /// The signature of a PQ input is not the length of a Bonsai signature.
+    InvalidPqSignatureLength,
 }
 
 #[cfg(test)]

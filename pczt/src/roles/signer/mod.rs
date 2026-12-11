@@ -60,6 +60,7 @@ use alloc::vec::Vec;
 use orchard::primitives::redpallas;
 use rand_core::{CryptoRng, Rng};
 
+use ::transparent::builder::{PqSigner, PqSigningOutcome, PqSigningRequest};
 use ::transparent::sighash::{SIGHASH_ANYONECANPAY, SIGHASH_NONE, SIGHASH_SINGLE, SighashPolicy};
 use zcash_primitives::transaction::sighash::V7SignatureContext;
 
@@ -430,6 +431,86 @@ impl Signer {
                 sighash_policy,
             )
         })
+    }
+
+    /// Calculates the signature digest that must be signed to authorize the post-quantum
+    /// spend at `index` in the PQ input list.
+    ///
+    /// Returns an error if `index` is invalid for this PCZT.
+    pub fn pq_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
+        match &self.sighash_data {
+            PcztSighashData::V7(data) if index < self.transparent.pq_inputs().len() => data
+                .signature_hash(&V7SignatureContext::Pq { index })
+                .map(|hash| *hash.as_ref())
+                .map_err(ExtractError::Sighash)
+                .map_err(Error::from),
+            // A PCZT for an earlier version has no PQ inputs.
+            _ => Err(Error::InvalidIndex),
+        }
+    }
+
+    /// Signs every post-quantum spend that has no signature yet, in one call to
+    /// `pq_signer`. Does not call it if there is nothing to sign. If this method returns an
+    /// error, it has added no signature.
+    ///
+    /// It is the caller's responsibility to perform any semantic validity checks on the
+    /// PCZT (for example, confirming that the change amounts are correct) before calling
+    /// this method.
+    pub fn sign_pq<S: PqSigner>(&mut self, pq_signer: &S) -> Result<(), PqError<S::Error>> {
+        let (indices, requests): (Vec<_>, Vec<_>) = self
+            .transparent
+            .pq_inputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| input.signature().is_none())
+            .map(|(index, input)| {
+                self.pq_sighash(index)
+                    .map(|sighash| (index, PqSigningRequest::new(*input.public_key(), sighash)))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PqError::Prepare)?
+            .into_iter()
+            .unzip();
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        let signatures = match pq_signer.sign(&requests).map_err(PqError::Signer)? {
+            PqSigningOutcome::Signed(signatures) if signatures.len() == requests.len() => {
+                signatures
+            }
+            PqSigningOutcome::Signed(signatures) => {
+                return Err(PqError::SignatureCountMismatch {
+                    expected: requests.len(),
+                    actual: signatures.len(),
+                });
+            }
+            PqSigningOutcome::MissingKey(position) => {
+                return Err(PqError::MissingKey {
+                    index: indices.get(position).copied().unwrap_or(position),
+                });
+            }
+        };
+        // Check every signature before adding any, so that a failed call changes nothing.
+        for ((index, request), signature) in indices.iter().zip(&requests).zip(&signatures) {
+            if !request
+                .public_key()
+                .verify(request.signature_digest(), signature)
+            {
+                return Err(PqError::InvalidSignature { index: *index });
+            }
+        }
+        for ((index, request), signature) in indices.into_iter().zip(&requests).zip(signatures) {
+            self.transparent.pq_inputs_mut()[index]
+                .append_signature(request.signature_digest(), signature)
+                .map_err(|_| PqError::InvalidSignature { index })?;
+        }
+
+        // A PQ signature commits to all of the transaction's effects.
+        self.global.tx_modifiable &= !(FLAG_TRANSPARENT_INPUTS_MODIFIABLE
+            | FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE
+            | FLAG_SHIELDED_MODIFIABLE);
+        Ok(())
     }
 
     fn generate_or_append_transparent_signature<F>(
@@ -806,6 +887,23 @@ impl Signer {
             issue,
         }
     }
+}
+
+/// Errors that can occur while signing the post-quantum spends of a PCZT. `E` is the error
+/// of the [`PqSigner`].
+#[derive(Debug)]
+pub enum PqError<E> {
+    /// A signature digest could not be computed.
+    Prepare(Error),
+    /// The signer failed.
+    Signer(E),
+    /// The signer has no key for the input at `index` in the PQ input list.
+    MissingKey { index: usize },
+    /// The signer returned a signature that is not valid for the input at `index` in the
+    /// PQ input list.
+    InvalidSignature { index: usize },
+    /// The signer returned a number of signatures other than the number of requests.
+    SignatureCountMismatch { expected: usize, actual: usize },
 }
 
 /// Errors that can occur while creating signatures for a PCZT.

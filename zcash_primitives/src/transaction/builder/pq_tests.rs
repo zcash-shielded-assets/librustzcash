@@ -73,20 +73,20 @@ fn pq_output_requires_explicit_v7_and_nu8() {
 }
 
 #[test]
-fn pq_pczt_propagates_unsupported_before_balance_checks() {
+fn pq_pczt_output_counts_towards_the_balance() {
     let mut builder = builder();
     builder
         .propose_version::<Infallible>(TxVersion::V7)
         .unwrap();
+    let value = Zatoshis::const_from_u64(1);
     builder.add_transparent_pq_output(output(
-        Zatoshis::const_from_u64(1),
+        value,
         pq::bonsai::PublicKey::from_array([0; pq::bonsai::PUBLIC_KEY_BYTES]),
     ));
+    let fee = builder.get_fee(&zip317::FeeRule::standard()).unwrap();
     assert!(matches!(
         builder.build_for_pczt(UnwrapErr(SysRng), &zip317::FeeRule::standard()),
-        Err(Error::TransparentBuild(
-            transparent::builder::Error::UnsupportedPq
-        ))
+        Err(Error::InsufficientFunds(missing)) if missing == (value + fee).unwrap().into()
     ));
 }
 

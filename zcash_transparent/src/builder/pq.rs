@@ -167,6 +167,7 @@ impl<V> PqInputInfo<V> {
         self.single_key_body().is_some()
     }
 
+    #[cfg(feature = "transparent-inputs")]
     pub(super) fn input(&self) -> &pq::Input<EffectsOnly> {
         &self.input
     }

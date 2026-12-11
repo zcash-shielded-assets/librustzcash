@@ -24,6 +24,9 @@ mod signer;
 #[cfg(feature = "transparent-inputs")]
 pub use signer::{SignatureStatus, SignatureStatusError, SignerError};
 
+mod pq;
+pub use pq::{InvalidPqSignature, PqInput, PqOutput};
+
 mod spend_finalizer;
 pub use spend_finalizer::SpendFinalizerError;
 
@@ -51,6 +54,12 @@ pub struct Bundle<V> {
     /// Entries are added by the Constructor, and modified by an Updater, IO Finalizer,
     /// Signer, Combiner, or Spend Finalizer.
     pub(crate) outputs: Vec<Output<V>>,
+
+    /// The post-quantum transparent inputs in this bundle.
+    pub(crate) pq_inputs: Vec<PqInput<V>>,
+
+    /// The post-quantum transparent outputs in this bundle.
+    pub(crate) pq_outputs: Vec<PqOutput<V>>,
 }
 
 impl<V> Bundle<V> {
@@ -59,6 +68,13 @@ impl<V> Bundle<V> {
     /// This is used by Signers to apply signatures with `Input::sign`.
     pub fn inputs_mut(&mut self) -> &mut [Input<V>] {
         &mut self.inputs
+    }
+
+    /// Returns a mutable reference to the post-quantum inputs in this bundle.
+    ///
+    /// This is used by Signers to apply signatures with `PqInput::append_signature`.
+    pub fn pq_inputs_mut(&mut self) -> &mut [PqInput<V>] {
+        &mut self.pq_inputs
     }
 }
 
@@ -361,6 +377,8 @@ mod tests {
         let mut bundle = Bundle {
             inputs: vec![p2pkh_input(&pk), p2pkh_input(&pk_u)],
             outputs: vec![],
+            pq_inputs: vec![],
+            pq_outputs: vec![],
         };
 
         bundle.inputs[0]

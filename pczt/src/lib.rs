@@ -90,6 +90,11 @@ pub mod zip48;
 pub(crate) const MAGIC_BYTES: &[u8; 4] = b"PCZT";
 pub(crate) const PCZT_VERSION_1: u32 = 1;
 pub(crate) const PCZT_VERSION_2: u32 = 2;
+/// The version of the private encoding in [`pq`].
+///
+/// ZIP 374 numbers its encodings upwards from 1. The high bit keeps this number apart
+/// from all of them.
+pub(crate) const PCZT_VERSION_PQ: u32 = 0x8000_0001;
 
 const VERSIONED_HEADER_LEN: usize = 8;
 
@@ -182,6 +187,10 @@ pub mod v1 {
         type Error = super::EncodingError;
 
         fn try_from(pczt: super::Pczt) -> Result<Self, Self::Error> {
+            if pczt.transparent.has_pq() {
+                return Err(super::EncodingError::RequiresPq);
+            }
+
             // The v1 encoding cannot represent V6 or V7 transactions.
             if matches!(
                 pczt.global.tx_version,
@@ -310,6 +319,10 @@ pub mod v2 {
         type Error = super::EncodingError;
 
         fn try_from(pczt: super::Pczt) -> Result<Self, Self::Error> {
+            if pczt.transparent.has_pq() {
+                return Err(super::EncodingError::RequiresPq);
+            }
+
             Ok(Self {
                 global: pczt.global,
                 transparent: (pczt.transparent != transparent::EMPTY_BUNDLE)
@@ -505,6 +518,55 @@ pub mod v2 {
     }
 }
 
+/// Types and operations for the encoding of a PCZT with post-quantum transparent inputs or
+/// outputs.
+///
+/// This encoding is private to this fork. It is not the v3 encoding that ZIP 374 is to
+/// define, and other implementations cannot read it.
+pub mod pq {
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    use crate::{transparent, v2};
+
+    /// The in-memory type used for derived serialization: the v2 encoding of everything
+    /// but the post-quantum lists, then those lists.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct Pczt {
+        base: v2::Pczt,
+        pq_inputs: Vec<transparent::PqInput>,
+        pq_outputs: Vec<transparent::PqOutput>,
+    }
+
+    impl Pczt {
+        pub fn serialize(&self) -> Vec<u8> {
+            let bytes = crate::serialize_header(crate::MAGIC_BYTES, crate::PCZT_VERSION_PQ);
+            postcard::to_extend(&self, bytes).expect("can serialize into memory")
+        }
+
+        pub(super) fn into_logical(self) -> Result<super::Pczt, super::ParseError> {
+            let mut pczt = self.base.into_logical()?;
+            pczt.transparent.pq_inputs = self.pq_inputs;
+            pczt.transparent.pq_outputs = self.pq_outputs;
+            Ok(pczt)
+        }
+    }
+
+    impl TryFrom<super::Pczt> for Pczt {
+        type Error = super::EncodingError;
+
+        fn try_from(mut pczt: super::Pczt) -> Result<Self, Self::Error> {
+            let pq_inputs = core::mem::take(&mut pczt.transparent.pq_inputs);
+            let pq_outputs = core::mem::take(&mut pczt.transparent.pq_outputs);
+            Ok(Self {
+                base: v2::Pczt::try_from(pczt)?,
+                pq_inputs,
+                pq_outputs,
+            })
+        }
+    }
+}
+
 /// Errors that can occur while serializing a PCZT.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -516,6 +578,9 @@ pub enum EncodingError {
     UnsupportedOrchardNoteVersion,
     /// The PCZT contains data that can only be represented in v2.
     RequiresV2,
+    /// The PCZT has post-quantum inputs or outputs, which only the [`pq`] encoding can
+    /// represent.
+    RequiresPq,
 }
 
 /// A version of the PCZT serialization format.
@@ -525,6 +590,9 @@ pub enum EncodingVersion {
     V1,
     /// The version 2 encoding, produced by [`v2::Pczt::serialize`].
     V2,
+    /// The encoding of a PCZT with post-quantum inputs or outputs, produced by
+    /// [`pq::Pczt::serialize`].
+    Pq,
 }
 
 impl Pczt {
@@ -535,7 +603,9 @@ impl Pczt {
     pub fn has_data_in_pool(&self, pool: PoolType) -> bool {
         match pool {
             PoolType::TRANSPARENT => {
-                !self.transparent.inputs().is_empty() || !self.transparent.outputs().is_empty()
+                !self.transparent.inputs().is_empty()
+                    || !self.transparent.outputs().is_empty()
+                    || self.transparent.has_pq()
             }
             PoolType::SAPLING => {
                 !self.sapling.spends().is_empty() || !self.sapling.outputs().is_empty()
@@ -558,6 +628,9 @@ impl Pczt {
             PCZT_VERSION_2 => postcard::from_bytes::<v2::Pczt>(body)
                 .map_err(ParseError::Invalid)
                 .and_then(v2::Pczt::into_logical),
+            PCZT_VERSION_PQ => postcard::from_bytes::<pq::Pczt>(body)
+                .map_err(ParseError::Invalid)
+                .and_then(pq::Pczt::into_logical),
             _ => Err(ParseError::UnknownVersion(version)),
         }
     }
@@ -565,7 +638,8 @@ impl Pczt {
     /// Serializes this PCZT in the minimal encoding version capable of
     /// representing its content: the v1 encoding whenever the PCZT is
     /// representable in it (maximizing compatibility with receivers that
-    /// predate the v2 encoding), and the v2 encoding otherwise.
+    /// predate the v2 encoding), the [`pq`] encoding if the PCZT has post-quantum inputs
+    /// or outputs, and the v2 encoding otherwise.
     ///
     /// To force a specific PCZT version, use [`v1::Pczt`] or [`v2::Pczt`]
     /// directly. To learn the encoding version that was used, use
@@ -585,6 +659,9 @@ impl Pczt {
     /// Returns an [`EncodingError`] if this PCZT's content cannot be
     /// represented in any encoding version.
     pub fn serialize_with_version(self) -> Result<(EncodingVersion, Vec<u8>), EncodingError> {
+        if self.transparent.has_pq() {
+            return Ok((EncodingVersion::Pq, pq::Pczt::try_from(self)?.serialize()));
+        }
         // Fast pre-checks for the conditions that most commonly rule out the
         // v1 encoding, avoiding the speculative clone below.
         let requires_v2 = matches!(
@@ -705,6 +782,10 @@ impl Pczt {
             }),
         }?;
 
+        if transparent.has_pq() && !matches!(version, TxVersion::V7) {
+            return Err(ExtractError::PqNotSupported.into());
+        }
+
         match version {
             // Only V6 and later transaction formats carry an Ironwood bundle.
             TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 | TxVersion::V5 => {
@@ -728,6 +809,8 @@ impl Pczt {
                 }
                 validate_v7_signature_counts([
                     (PoolType::TRANSPARENT, transparent.inputs.len()),
+                    // PQ inputs have an index space of their own.
+                    (PoolType::TRANSPARENT, transparent.pq_inputs.len()),
                     (PoolType::SAPLING, sapling.spends.len()),
                     (PoolType::ORCHARD, orchard.actions.len()),
                     (PoolType::IRONWOOD, ironwood.actions.len()),
@@ -787,7 +870,22 @@ impl Pczt {
         let sapling_bundle = extract_sapling(&sapling.bundle)?;
         let orchard_bundle = extract_orchard(&orchard.bundle)?;
         let ironwood_bundle = extract_ironwood(&ironwood.bundle)?;
-        let mut prevouts = transparent.inputs().iter();
+        // The legacy inputs come before the PQ ones, as in the transaction's bundle.
+        let mut prevouts = transparent
+            .inputs()
+            .iter()
+            .map(|input| {
+                (
+                    (*input.prevout_txid(), *input.prevout_index()),
+                    *input.value(),
+                )
+            })
+            .chain(transparent.pq_inputs().iter().map(|input| {
+                (
+                    (*input.outpoint().hash(), input.outpoint().n()),
+                    input.coin().value(),
+                )
+            }));
 
         let tx_data = match version {
             #[cfg(feature = "zsa")]
@@ -821,10 +919,8 @@ impl Pczt {
                 global.expiry_height.into(),
                 transparent_delta,
                 |prevout| {
-                    let input = prevouts.next()?;
-                    (input.prevout_txid() == prevout.hash()
-                        && *input.prevout_index() == prevout.n())
-                    .then_some(*input.value())
+                    let (outpoint, value) = prevouts.next()?;
+                    (outpoint == (*prevout.hash(), prevout.n())).then_some(value)
                 },
                 Zatoshis::ZERO,
                 transparent_bundle,
@@ -868,8 +964,8 @@ impl Pczt {
     ///
     /// Returns [`ExtractError`] for malformed bundles or an unsupported version/branch
     /// combination. V7 additionally requires an expiry height at most 499,999,999 and
-    /// at most 65,536 transparent inputs, Sapling Spends, or actions in each Orchard
-    /// protocol pool.
+    /// at most 65,536 transparent inputs, post-quantum transparent inputs, Sapling Spends,
+    /// or actions in each Orchard protocol pool.
     #[cfg(any(feature = "io-finalizer", feature = "signer"))]
     pub fn into_effects(self) -> Result<TransactionData<EffectsOnly>, ExtractError> {
         self.into_parsed_effects().map(|parsed| parsed.tx_data)
@@ -945,9 +1041,11 @@ impl Pczt {
     }
 
     /// Returns the [`SignatureStatus`] of each transparent spend of this PCZT, in order, as
-    /// determined by [`Input::signature_status`] under `sighash_policy`.
+    /// determined by [`Input::signature_status`] under `sighash_policy`. The post-quantum
+    /// spends are not included.
     ///
-    /// The transparent spends can be finalized once every status is complete. A PCZT without
+    /// The transparent spends can be finalized once every status is complete, and every
+    /// post-quantum spend is signed. A PCZT without
     /// transparent spends has no statuses.
     ///
     /// Returns an error if the transaction's effects cannot be extracted from this PCZT, or
@@ -1102,8 +1200,20 @@ fn transparent_value_balance(
             ))
         })
     }
-    let inputs = total(bundle.inputs().iter().map(|input| input.value))?;
-    let outputs = total(bundle.outputs().iter().map(|output| output.value))?;
+    let inputs = total(
+        bundle
+            .inputs()
+            .iter()
+            .map(|input| input.value)
+            .chain(bundle.pq_inputs().iter().map(|input| input.value)),
+    )?;
+    let outputs = total(
+        bundle
+            .outputs()
+            .iter()
+            .map(|output| output.value)
+            .chain(bundle.pq_outputs().iter().map(|output| output.value)),
+    )?;
     (inputs - outputs).ok_or(ExtractError::TransparentValueBalance(
         BalanceError::Underflow,
     ))
@@ -1114,7 +1224,9 @@ fn transparent_value_balance(
 const MAX_V7_SIGNATURE_COUNT: usize = u16::MAX as usize + 1;
 
 #[cfg(any(feature = "io-finalizer", feature = "signer", feature = "tx-extractor"))]
-fn validate_v7_signature_counts(counts: [(PoolType, usize); 4]) -> Result<(), ExtractError> {
+fn validate_v7_signature_counts(
+    counts: impl IntoIterator<Item = (PoolType, usize)>,
+) -> Result<(), ExtractError> {
     for (pool, count) in counts {
         if count > MAX_V7_SIGNATURE_COUNT {
             return Err(ExtractError::TooManySignatureIndices { pool, count });
@@ -1288,6 +1400,8 @@ pub enum ExtractError {
     /// The PCZT carries Ironwood bundle data, but its transaction version does not
     /// support an Ironwood bundle.
     IronwoodNotSupported,
+    /// The PCZT has post-quantum inputs or outputs, but its transaction version is not 7.
+    PqNotSupported,
     /// An error occurred parsing the Ironwood PCZT bundle from the PCZT data.
     IronwoodParse(crate::orchard::ParseError),
     /// An error occurred extracting the Orchard protocol bundle from the Orchard PCZT bundle.
@@ -1339,6 +1453,10 @@ impl core::fmt::Display for ExtractError {
             ExtractError::IronwoodExtract(e) => {
                 write!(f, "could not extract the Ironwood bundle: {e}")
             }
+            ExtractError::PqNotSupported => write!(
+                f,
+                "only a version 7 transaction can have post-quantum inputs or outputs"
+            ),
             ExtractError::IronwoodNotSupported => write!(
                 f,
                 "the PCZT carries Ironwood bundle data, but its transaction version has no \

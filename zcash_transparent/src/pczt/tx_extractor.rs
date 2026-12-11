@@ -1,6 +1,5 @@
 use alloc::vec::Vec;
 use core::fmt::Debug;
-use zcash_script::script;
 
 use crate::{
     address::Script,
@@ -8,7 +7,7 @@ use crate::{
     sighash::{TransparentAuthorizingContext, TransparentSigningContext},
 };
 
-use super::Input;
+use super::{Input, PqInput};
 
 impl<V: Copy + Debug> super::Bundle<V> {
     /// Extracts the effects of this PCZT bundle as a [regular `Bundle`].
@@ -19,7 +18,7 @@ impl<V: Copy + Debug> super::Bundle<V> {
     pub fn extract_effects(
         &self,
     ) -> Result<Option<crate::bundle::Bundle<EffectsOnly, V>>, TxExtractorError> {
-        self.to_tx_data(|_| Ok(()), |_| Ok(EffectsOnly))
+        self.to_tx_data(|_| Ok(()), |_| Ok(()), |_| Ok(EffectsOnly))
     }
 
     /// Returns the genuine previous outputs in input order for signature hashing.
@@ -40,21 +39,29 @@ impl<V: Copy + Debug> super::Bundle<V> {
                 input
                     .script_sig
                     .clone()
+                    .map(Script::from)
                     .ok_or(TxExtractorError::MissingScriptSig)
+            },
+            |input| {
+                input
+                    .input_script()
+                    .ok_or(TxExtractorError::MissingPqSignature)
             },
             |bundle| Ok(Unbound(signing_context(bundle))),
         )
     }
 
-    fn to_tx_data<A, E, F, G>(
+    fn to_tx_data<A, E, F, P, G>(
         &self,
         script_sig: F,
+        pq_script_sig: P,
         bundle_auth: G,
     ) -> Result<Option<crate::bundle::Bundle<A, V>>, E>
     where
         A: Authorization,
         E: From<TxExtractorError>,
         F: Fn(&Input<V>) -> Result<<A as Authorization>::ScriptSig, E>,
+        P: Fn(&PqInput<V>) -> Result<<A as Authorization>::ScriptSig, E>,
         G: FnOnce(&Self) -> Result<A, E>,
     {
         let vin = self
@@ -77,15 +84,26 @@ impl<V: Copy + Debug> super::Bundle<V> {
             .map(|output| TxOut::new(output.value, Script::from(&output.script_pubkey)))
             .collect::<Vec<_>>();
 
-        Ok(if vin.is_empty() && vout.is_empty() {
-            None
-        } else {
-            Some(crate::bundle::Bundle::from_legacy_parts(
-                vin,
-                vout,
-                bundle_auth(self)?,
-            ))
-        })
+        let pq_vin = self
+            .pq_inputs
+            .iter()
+            .map(|input| {
+                Ok(
+                    pq::Input::new(input.outpoint().clone(), pq_script_sig(input)?, u32::MAX)
+                        .expect("PQ input records have non-null outpoints"),
+                )
+            })
+            .collect::<Result<Vec<_>, E>>()?;
+
+        let pq_vout = self
+            .pq_outputs
+            .iter()
+            .map(|output| output.txout().clone())
+            .collect::<Vec<_>>();
+
+        let bundle =
+            crate::bundle::Bundle::from_parts(vin, vout, pq_vin, pq_vout, bundle_auth(self)?);
+        Ok((!bundle.is_empty()).then_some(bundle))
     }
 }
 
@@ -95,6 +113,8 @@ impl<V: Copy + Debug> super::Bundle<V> {
 pub enum TxExtractorError {
     /// The Transaction Extractor role requires all `script_sig` fields to be set.
     MissingScriptSig,
+    /// The Transaction Extractor role requires all PQ inputs to be signed.
+    MissingPqSignature,
 }
 
 fn signing_context<V: Copy>(bundle: &super::Bundle<V>) -> TransparentSigningContext<V> {
@@ -109,7 +129,13 @@ fn signing_context<V: Copy>(bundle: &super::Bundle<V>) -> TransparentSigningCont
         })
         .collect();
 
-    TransparentSigningContext::new(inputs, vec![])
+    let pq_inputs = bundle
+        .pq_inputs
+        .iter()
+        .map(|input| (input.outpoint().clone(), input.coin().clone()))
+        .collect();
+
+    TransparentSigningContext::new(inputs, pq_inputs)
 }
 
 /// Authorizing data for a transparent bundle in a transaction that is just missing
@@ -118,7 +144,7 @@ fn signing_context<V: Copy>(bundle: &super::Bundle<V>) -> TransparentSigningCont
 pub struct Unbound<V>(TransparentSigningContext<V>);
 
 impl<V: Debug> Authorization for Unbound<V> {
-    type ScriptSig = script::Sig;
+    type ScriptSig = Script;
 }
 
 impl<V: Debug> TransparentAuthorizingContext<V> for Unbound<V> {

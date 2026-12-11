@@ -74,8 +74,9 @@ ripemd.workspace = true
 secp256k1.workspace = true
 sha2.workspace = true
 shardtree.workspace = true
-transparent = { workspace = true, features = ["test-dependencies"] }
+transparent = { workspace = true, features = ["test-dependencies", "pq-signing"] }
 zcash_primitives = { workspace = true, features = [
+    "circuits",
     "test-dependencies",
     "transparent-inputs",
 ] }
@@ -171,6 +172,7 @@ signer = [
     "orchard",
     "sapling",
     "transparent",
+    "transparent/pq-verification",
 ]
 
 ## Enables the Spend Finalizer role.
@@ -188,6 +190,7 @@ tx-extractor = [
     "sapling",
     "sapling/circuit",
     "transparent",
+    "transparent/pq-verification",
 ]
 
 # Undocumented internal feature flag for enabling features needed for tests.
@@ -209,6 +212,10 @@ internal-tests = [
 
 [[test]]
 name = "end_to_end"
+required-features = ["internal-tests"]
+
+[[test]]
+name = "pq"
 required-features = ["internal-tests"]
 
 [lints]

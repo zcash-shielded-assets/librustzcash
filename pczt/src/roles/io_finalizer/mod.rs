@@ -62,10 +62,14 @@ impl IoFinalizer {
 
         // We can't build a transaction that has no spends or outputs.
         // However, we don't attempt to reject an entirely dummy transaction.
-        if pczt.transparent.inputs.is_empty() && !has_shielded_spends {
+        let has_transparent_inputs =
+            !(pczt.transparent.inputs.is_empty() && pczt.transparent.pq_inputs.is_empty());
+        let has_transparent_outputs =
+            !(pczt.transparent.outputs.is_empty() && pczt.transparent.pq_outputs.is_empty());
+        if !has_transparent_inputs && !has_shielded_spends {
             return Err(Error::NoSpends);
         }
-        if pczt.transparent.outputs.is_empty() && !has_shielded_outputs {
+        if !has_transparent_outputs && !has_shielded_outputs {
             return Err(Error::NoOutputs);
         }
 

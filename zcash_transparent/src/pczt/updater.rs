@@ -6,7 +6,7 @@ use zcash_script::script::{self, Evaluable};
 
 use crate::address::TransparentAddress;
 
-use super::{Bip32Derivation, Bundle, Input, Output};
+use super::{Bip32Derivation, Bundle, Input, Output, PqInput, PqOutput};
 
 impl<V> Bundle<V> {
     /// Updates the bundle with information provided in the given closure.
@@ -53,6 +53,32 @@ impl<V> Updater<'_, V> {
                 .get_mut(index)
                 .ok_or(UpdaterError::InvalidIndex)?,
         ))
+    }
+
+    /// Updates the post-quantum input at the given index of the PQ input list with
+    /// information provided in the given closure.
+    pub fn update_pq_input_with<F>(&mut self, index: usize, f: F) -> Result<(), UpdaterError>
+    where
+        F: FnOnce(&mut PqInput<V>) -> Result<(), UpdaterError>,
+    {
+        f(self
+            .0
+            .pq_inputs
+            .get_mut(index)
+            .ok_or(UpdaterError::InvalidIndex)?)
+    }
+
+    /// Updates the post-quantum output at the given index of the PQ output list with
+    /// information provided in the given closure.
+    pub fn update_pq_output_with<F>(&mut self, index: usize, f: F) -> Result<(), UpdaterError>
+    where
+        F: FnOnce(&mut PqOutput<V>) -> Result<(), UpdaterError>,
+    {
+        f(self
+            .0
+            .pq_outputs
+            .get_mut(index)
+            .ok_or(UpdaterError::InvalidIndex)?)
     }
 }
 

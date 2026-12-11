@@ -315,10 +315,7 @@ impl Creator {
                 tx_modifiable: INITIAL_TX_MODIFIABLE,
                 proprietary: BTreeMap::new(),
             },
-            transparent: crate::transparent::Bundle {
-                inputs: vec![],
-                outputs: vec![],
-            },
+            transparent: crate::transparent::EMPTY_BUNDLE,
             sapling,
             orchard,
             ironwood: OrchardBundle {

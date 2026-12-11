@@ -152,7 +152,11 @@ impl<'a> TransactionExtractor<'a> {
         #[cfg(feature = "zsa")]
         let signed_issue = pczt.issue.to_signed();
 
-        let crate::ParsedPczt { tx_data, .. } = pczt.extract_tx_data::<Unbound, Error>(
+        let crate::ParsedPczt {
+            tx_data,
+            transparent: transparent_pczt,
+            ..
+        } = pczt.extract_tx_data::<Unbound, Error>(
             crate::common::AnchorRequirement::Required,
             |t| {
                 t.extract()
@@ -190,6 +194,14 @@ impl<'a> TransactionExtractor<'a> {
         let (tx_data, sighashes) = if tx_data.version() == TxVersion::V7 {
             let sighash_data = V7SighashData::from_authorizing_context(&tx_data, &())
                 .map_err(crate::ExtractError::Digest)?;
+            for (index, input) in transparent_pczt.pq_inputs().iter().enumerate() {
+                let sighash = sighash_data
+                    .signature_hash(&V7SignatureContext::Pq { index })
+                    .map_err(crate::ExtractError::Sighash)?;
+                if !input.verify_signature(sighash.as_ref()) {
+                    return Err(Error::InvalidPqSignature { index });
+                }
+            }
             let sighashes = ExtractorSighashes::V7 {
                 sapling: tx_data
                     .sapling_bundle()
@@ -440,6 +452,10 @@ pub enum Error {
     Sapling(SaplingError),
     SaplingRequired,
     SighashMismatch,
+    /// The signature of the input at `index` in the PQ input list is not valid.
+    InvalidPqSignature {
+        index: usize,
+    },
     /// The extracted transaction cannot be serialized.
     Transaction(corez::io::Error),
     Transparent(TransparentError),

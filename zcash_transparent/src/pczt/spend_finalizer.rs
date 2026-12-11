@@ -25,6 +25,8 @@ impl<V> Bundle<V> {
     /// - P2PKH
     /// - P2SH with one of these redeem script formats:
     ///   - P2MS
+    ///
+    /// Post-quantum inputs must be signed.
     pub fn finalize_spends(&mut self) -> Result<(), SpendFinalizerError> {
         self.finalize_spends_with_sighash_policy(SighashPolicy::ALL_ONLY)
     }
@@ -46,6 +48,19 @@ impl<V> Bundle<V> {
         &mut self,
         sighash_policy: SighashPolicy,
     ) -> Result<(), SpendFinalizerError> {
+        // The input script of a PQ input follows from its signature, so it only has to be
+        // signed. A PQ signature always commits to the whole transaction.
+        if !self.pq_inputs.is_empty() && !sighash_policy.permits(SighashType::ALL) {
+            return Err(SpendFinalizerError::DisallowedSighashType(SighashType::ALL));
+        }
+        if self
+            .pq_inputs
+            .iter()
+            .any(|input| input.signature().is_none())
+        {
+            return Err(SpendFinalizerError::MissingSignature);
+        }
+
         // For each input, the Spend Finalizer determines if the input has enough data to
         // pass validation. If it does, it must construct the `script_sig` and place it
         // into the PCZT input. If `script_sig` is empty for an input, the field should
@@ -313,6 +328,8 @@ mod tests {
         let mut bundle = Bundle {
             inputs: vec![input],
             outputs: vec![],
+            pq_inputs: vec![],
+            pq_outputs: vec![],
         };
 
         let result = bundle.finalize_spends();
@@ -363,6 +380,8 @@ mod tests {
         Bundle {
             inputs: vec![input],
             outputs: vec![],
+            pq_inputs: vec![],
+            pq_outputs: vec![],
         }
         .finalize_spends_with_sighash_policy(sighash_policy)
     }
@@ -385,6 +404,8 @@ mod tests {
         let mut bundle = Bundle {
             inputs: vec![input],
             outputs: vec![],
+            pq_inputs: vec![],
+            pq_outputs: vec![],
         };
 
         bundle.finalize_spends().unwrap();

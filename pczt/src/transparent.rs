@@ -25,6 +25,17 @@ pub struct Bundle {
     pub(crate) inputs: Vec<Input>,
     #[getset(get = "pub")]
     pub(crate) outputs: Vec<Output>,
+
+    // The v1 and v2 encodings cannot represent the post-quantum lists, and refuse a PCZT
+    // in which they are not empty. Only the encoding in `crate::pq` carries them.
+    /// The post-quantum inputs.
+    #[getset(get = "pub")]
+    #[serde(skip)]
+    pub(crate) pq_inputs: Vec<PqInput>,
+    /// The post-quantum outputs.
+    #[getset(get = "pub")]
+    #[serde(skip)]
+    pub(crate) pq_outputs: Vec<PqOutput>,
 }
 
 /// The canonical empty transparent bundle: the form the transparent bundle of a PCZT
@@ -32,7 +43,50 @@ pub struct Bundle {
 pub(crate) const EMPTY_BUNDLE: Bundle = Bundle {
     inputs: Vec::new(),
     outputs: Vec::new(),
+    pq_inputs: Vec::new(),
+    pq_outputs: Vec::new(),
 };
+
+/// Information about a post-quantum transparent input within a transaction.
+///
+/// The coin being spent is the one that commits to the single-key body of `public_key`.
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Getters)]
+#[getset(get = "pub")]
+pub struct PqInput {
+    /// The ID of the transaction that created the coin, in internal byte order.
+    pub(crate) prevout_txid: [u8; 32],
+    /// The index of the coin in the outpoint space of that transaction.
+    pub(crate) prevout_index: u32,
+    /// The value of the coin, in zatoshis.
+    pub(crate) value: u64,
+    /// The Bonsai public key that can spend the coin.
+    #[serde_as(as = "[_; 40]")]
+    pub(crate) public_key: [u8; 40],
+    /// The Bonsai signature of this input, set by a Signer.
+    pub(crate) signature: Option<Vec<u8>>,
+    /// Proprietary fields related to the coin being spent.
+    pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
+}
+
+/// Information about a post-quantum transparent output within a transaction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Getters)]
+#[getset(get = "pub")]
+pub struct PqOutput {
+    /// The value of the output, in zatoshis.
+    pub(crate) value: u64,
+    /// The signature scheme of the output.
+    pub(crate) scheme: u8,
+    /// The commitment to the script that can spend the output.
+    pub(crate) commitment: [u8; 32],
+    /// The user-facing address to which this output is being sent, if any.
+    ///
+    /// Signers must parse this address (if present) and confirm that it contains the
+    /// receiver of this output.
+    pub(crate) user_address: Option<String>,
+    /// Proprietary fields related to the coin being created.
+    pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
+}
 
 /// Information about a transparent input within a transaction.
 #[serde_as]
@@ -190,6 +244,11 @@ pub struct Output {
 }
 
 impl Bundle {
+    /// Whether this bundle has post-quantum inputs or outputs.
+    pub fn has_pq(&self) -> bool {
+        !self.pq_inputs.is_empty() || !self.pq_outputs.is_empty()
+    }
+
     /// Merges this bundle with another.
     ///
     /// Returns `None` if the bundles have conflicting data.
@@ -203,7 +262,15 @@ impl Bundle {
         let Self {
             mut inputs,
             mut outputs,
+            pq_inputs,
+            pq_outputs,
         } = other;
+
+        // No role adds PQ inputs or outputs to a PCZT, so the lists always have all of
+        // their entries.
+        if self.pq_inputs.len() != pq_inputs.len() || self.pq_outputs.len() != pq_outputs.len() {
+            return None;
+        }
 
         match (
             self_global.inputs_modifiable(),
@@ -310,6 +377,53 @@ impl Bundle {
             }
         }
 
+        for (lhs, rhs) in self.pq_inputs.iter_mut().zip(pq_inputs) {
+            // Destructure `rhs` to ensure we handle everything.
+            let PqInput {
+                prevout_txid,
+                prevout_index,
+                value,
+                public_key,
+                signature,
+                proprietary,
+            } = rhs;
+
+            if lhs.prevout_txid != prevout_txid
+                || lhs.prevout_index != prevout_index
+                || lhs.value != value
+                || lhs.public_key != public_key
+            {
+                return None;
+            }
+
+            if !(merge_optional(&mut lhs.signature, signature)
+                && merge_map(&mut lhs.proprietary, proprietary))
+            {
+                return None;
+            }
+        }
+
+        for (lhs, rhs) in self.pq_outputs.iter_mut().zip(pq_outputs) {
+            // Destructure `rhs` to ensure we handle everything.
+            let PqOutput {
+                value,
+                scheme,
+                commitment,
+                user_address,
+                proprietary,
+            } = rhs;
+
+            if lhs.value != value || lhs.scheme != scheme || lhs.commitment != commitment {
+                return None;
+            }
+
+            if !(merge_optional(&mut lhs.user_address, user_address)
+                && merge_map(&mut lhs.proprietary, proprietary))
+            {
+                return None;
+            }
+        }
+
         Some(self)
     }
 }
@@ -383,7 +497,37 @@ impl Bundle {
             })
             .collect::<Result<_, _>>()?;
 
+        let pq_inputs = self
+            .pq_inputs
+            .into_iter()
+            .map(|input| {
+                transparent::pczt::PqInput::parse(
+                    input.prevout_txid,
+                    input.prevout_index,
+                    input.value,
+                    input.public_key,
+                    input.signature,
+                    input.proprietary,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+
+        let pq_outputs = self
+            .pq_outputs
+            .into_iter()
+            .map(|output| {
+                transparent::pczt::PqOutput::parse(
+                    output.value,
+                    output.scheme,
+                    output.commitment,
+                    output.user_address,
+                    output.proprietary,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+
         transparent::pczt::Bundle::parse(inputs, outputs)
+            .map(|bundle| bundle.with_pq(pq_inputs, pq_outputs))
     }
 
     pub(crate) fn serialize_from(
@@ -469,6 +613,38 @@ impl Bundle {
             })
             .collect();
 
-        Self { inputs, outputs }
+        let pq_inputs = bundle
+            .pq_inputs()
+            .iter()
+            .map(|input| PqInput {
+                prevout_txid: *input.outpoint().hash(),
+                prevout_index: input.outpoint().n(),
+                value: input.coin().value().into_u64(),
+                public_key: *input.public_key().as_bytes(),
+                signature: input
+                    .signature()
+                    .map(|signature| signature.as_bytes().to_vec()),
+                proprietary: input.proprietary().clone(),
+            })
+            .collect();
+
+        let pq_outputs = bundle
+            .pq_outputs()
+            .iter()
+            .map(|output| PqOutput {
+                value: output.txout().value().into_u64(),
+                scheme: output.txout().scheme().to_byte(),
+                commitment: *output.txout().commitment().as_bytes(),
+                user_address: output.user_address().cloned(),
+                proprietary: output.proprietary().clone(),
+            })
+            .collect();
+
+        Self {
+            inputs,
+            outputs,
+            pq_inputs,
+            pq_outputs,
+        }
     }
 }
